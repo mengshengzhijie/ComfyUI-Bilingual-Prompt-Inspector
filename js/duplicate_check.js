@@ -14,8 +14,8 @@ function injectStyles() {
   style.id = STYLE_ID;
   style.textContent = [
     // holder 才是交给画布的 widget 元素：节点拖大时它被拉伸，胶囊自己锁死高度不跟着变
-    `.bpi-dup-holder{display:flex;align-items:center;justify-content:flex-start;width:100%;min-height:${PILL_HEIGHT}px;overflow:hidden}`,
-    `.bpi-dup-pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-size:12px;line-height:1.5;height:${PILL_HEIGHT}px;box-sizing:border-box;flex:none;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}`,
+    `.bpi-dup-holder{display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;width:100%;min-height:${PILL_HEIGHT}px;overflow:hidden}`,
+    `.bpi-dup-pill{display:inline-flex;align-items:center;gap:6px;cursor:pointer;padding:3px 10px;border-radius:999px;font-size:12px;line-height:1.5;height:${PILL_HEIGHT}px;box-sizing:border-box;flex:none;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}`,
     ".bpi-dup-pill .bpi-dup-dot{width:7px;height:7px;border-radius:50%;flex:none}",
     ".bpi-dup-pill .bpi-dup-text{overflow:hidden;text-overflow:ellipsis}",
     ".bpi-dup-pill.bpi-dup-warn{background:rgba(214,158,46,.18);color:#8a5a00}",
@@ -23,6 +23,24 @@ function injectStyles() {
     ".bpi-dup-pill.bpi-dup-idle{background:rgba(128,128,128,.14);opacity:.75}",
     ".dark-theme .bpi-dup-pill.bpi-dup-warn{color:#e8b85c}",
     ".dark-theme .bpi-dup-pill.bpi-dup-warn .bpi-dup-dot{background:#e8b85c}",
+    // 胶囊右侧的展开箭头：只在有重复时出现
+    ".bpi-dup-row{display:flex;align-items:center;gap:6px;width:100%;min-width:0}",
+    ".bpi-dup-arrow{margin-left:auto;flex:none;font-size:9px;color:inherit;opacity:.85;padding-left:2px}",
+    ".bpi-dup-list{display:flex;flex-direction:column;gap:1px;margin-top:4px;overflow-y:auto;font-size:11px;line-height:1.7}",
+    ".bpi-dup-list[hidden]{display:none}",
+    ".bpi-dup-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 6px;border-radius:4px;background:rgba(214,158,46,.10)}",
+    // 按次数换色相：琥珀 → 紫 → 红棕。不用绿色（看着像「没问题」），也不用亮蓝（在黄底上跳）
+    ".bpi-dup-item.bpi-dup-twice{background:rgba(214,158,46,.18)}",
+    ".bpi-dup-item.bpi-dup-thrice{background:rgba(148,118,214,.22)}",
+    ".bpi-dup-item.bpi-dup-many{background:rgba(196,84,48,.24)}",
+    ".bpi-dup-item.bpi-dup-many .bpi-dup-times{color:#8a3a08;font-weight:700}",
+    ".dark-theme .bpi-dup-item.bpi-dup-twice{background:rgba(232,184,92,.22)}",
+    ".dark-theme .bpi-dup-item.bpi-dup-thrice{background:rgba(168,142,240,.24)}",
+    ".dark-theme .bpi-dup-item.bpi-dup-many{background:rgba(255,124,84,.26)}",
+    ".dark-theme .bpi-dup-item.bpi-dup-many .bpi-dup-times{color:#ffb98a}",
+    ".bpi-dup-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+    ".bpi-dup-times{flex:none;color:#8a5a00}",
+    ".dark-theme .bpi-dup-times{color:#e8b85c}",
   ].join("");
   document.head.appendChild(style);
 }
@@ -43,19 +61,84 @@ function upstreamWidget(node) {
   );
 }
 
+const LIST_ROW_HEIGHT = 20;
+const LIST_MAX_ROWS = 8;
+
+function listHeight(state) {
+  const rows = Math.min(state.terms?.length ?? 0, LIST_MAX_ROWS);
+  return rows ? rows * LIST_ROW_HEIGHT + 8 : 0;
+}
+
+function renderList(state) {
+  state.list.replaceChildren();
+  for (const item of state.terms) {
+    const row = document.createElement("div");
+    const level = item.count >= 4 ? "bpi-dup-many" : item.count === 3 ? "bpi-dup-thrice" : item.count === 2 ? "bpi-dup-twice" : "";
+    row.className = `bpi-dup-item${level ? ` ${level}` : ""}`;
+    const name = document.createElement("span");
+    name.className = "bpi-dup-name";
+    name.textContent = item.term ?? "";
+    const times = document.createElement("span");
+    times.className = "bpi-dup-times";
+    times.textContent = item.count > 1 ? `×${item.count}` : "";
+    row.append(name, times);
+    state.list.appendChild(row);
+  }
+}
+
+function applyNodeHeight(node) {
+  const state = node._duplicateCheck;
+  if (!state) return;
+  const extra = state.expanded ? listHeight(state) : 0;
+  const width = node.size?.[0] ?? 236;
+  node.setSize?.([width, (state.baseHeight || 96) + extra]);
+  node.onResize?.(node.size);
+  node.setDirtyCanvas?.(true, true);
+}
+
+function collapseList(node) {
+  const state = node._duplicateCheck;
+  if (!state?.expanded) return;
+  state.expanded = false;
+  state.list.hidden = true;
+  state.toggle.textContent = "▼";
+  applyNodeHeight(node);
+}
+
+function toggleList(node) {
+  const state = node._duplicateCheck;
+  if (!state) return;
+  if (state.expanded) {
+    collapseList(node);
+    return;
+  }
+  state.baseHeight = node.size?.[1] ?? 96;
+  state.expanded = true;
+  state.list.hidden = false;
+  state.toggle.textContent = "▲";
+  applyNodeHeight(node);
+}
+
 function setPill(node, text, tone, terms = []) {
   const state = node._duplicateCheck;
   if (!state) return;
   state.pill.className = `bpi-dup-pill ${tone === "warn" ? "bpi-dup-warn" : "bpi-dup-idle"}`;
   state.textNode.textContent = text;
   state.dot.style.display = tone === "warn" ? "" : "none";
-  state.pill.title = terms.length ? terms.join("、") : "";
+  state.pill.title = terms.length
+    ? terms.map((item) => (item.count > 1 ? `${item.term}×${item.count}` : item.term)).join("、")
+    : "";
 }
 
 function applyResult(node, count, terms = []) {
   const state = node._duplicateCheck;
   if (!state) return;
   state.count = count;
+  state.terms = Array.isArray(terms) ? terms : [];
+  state.toggle.hidden = !(state.connected && count > 0);
+  renderList(state);
+  // 重复项没了就自动收起，别留一块空白
+  if (state.expanded && !state.terms.length) collapseList(node);
   if (!state.connected) {
     setPill(node, t("Waiting for prompt"), "idle");
   } else if (count > 0) {
@@ -74,7 +157,7 @@ async function runCheck(node, text) {
   try {
     const data = await checkDuplicateTags(text);
     if (state.ticket !== ticket) return;
-    applyResult(node, data?.count ?? 0, (data?.terms ?? []).map((item) => item.term));
+    applyResult(node, data?.count ?? 0, Array.isArray(data?.terms) ? data.terms : []);
   } catch {
     // 查询失败就保持上一次的状态，别把节点闪成「无重复」误导人
   }
@@ -121,19 +204,40 @@ app.registerExtension({
       if (this.inputs?.[0]) this.inputs[0].label = "提示词";
       const holder = document.createElement("div");
       holder.className = "bpi-dup-holder";
+      const row = document.createElement("div");
+      row.className = "bpi-dup-row";
       const pill = document.createElement("div");
       pill.className = "bpi-dup-pill bpi-dup-idle";
       const dot = document.createElement("span");
       dot.className = "bpi-dup-dot";
       const textNode = document.createElement("span");
       textNode.className = "bpi-dup-text";
-      pill.append(dot, textNode);
-      holder.append(pill);
-      this._duplicateCheck = { pill, dot, textNode, count: 0, connected: false };
+      const arrow = document.createElement("span");
+      arrow.className = "bpi-dup-arrow";
+      arrow.textContent = "▼";
+      arrow.hidden = true;
+      pill.append(dot, textNode, arrow);
+      row.append(pill);
+      const list = document.createElement("div");
+      list.className = "bpi-dup-list";
+      list.hidden = true;
+      holder.append(row, list);
+      const nodeRef = this;
+      pill.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!arrow.hidden) toggleList(nodeRef);
+      });
+      this._duplicateCheck = {
+        pill, dot, textNode, toggle: arrow, list,
+        count: 0, connected: false, expanded: false, terms: [], baseHeight: 0,
+      };
       try {
+        const holdHeight = () => PILL_HEIGHT
+          + (this._duplicateCheck?.expanded ? listHeight(this._duplicateCheck) : 0);
         this.addDOMWidget("bpi_duplicate_status", "bpi-duplicate-status", holder, {
-          getMinHeight: () => PILL_HEIGHT,
-          getMaxHeight: () => PILL_HEIGHT,
+          getMinHeight: holdHeight,
+          getMaxHeight: holdHeight,
           hideOnZoom: false,
           serialize: false,
         });
@@ -177,7 +281,18 @@ app.registerExtension({
       // 后端 ui 的值会被 execution.py 展开成列表，所以这里取第一个元素
       const counts = message?.duplicate_count;
       const count = Number(Array.isArray(counts) ? counts[0] : counts);
-      applyResult(this, Number.isFinite(count) ? count : 0, message?.duplicate_terms ?? []);
+      // ui 里只带了标签名（拿不到次数），包成对象方便和接口返回共用同一套渲染
+      const rawTerms = message?.duplicate_terms ?? [];
+      const list = (Array.isArray(rawTerms) ? rawTerms : [rawTerms]).map((item) =>
+        typeof item === "string" ? { term: item, count: 0 } : item,
+      );
+      applyResult(this, Number.isFinite(count) ? count : 0, list);
+      // 执行结果只带了标签名，没有次数：补一次实时查询，把次数补上
+      const text = state.source?.value;
+      if (typeof text === "string" && text) {
+        state.checkedText = null;
+        scheduleCheck(this, text);
+      }
     };
 
     const originalRemoved = nodeType.prototype.onRemoved;

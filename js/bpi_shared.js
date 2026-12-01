@@ -1401,7 +1401,11 @@ function injectBpiStyles() {
     /* 设置面板里的可展开分组：直接用原生 details，三角自己画，展开状态由 open 属性管 */
     /* 折叠块：收起时竖条是灰的，展开后按嵌套深度取不同颜色（彩虹括号那种） */
 :root{--bpi-fold-1:#4f9cf9;--bpi-fold-2:#22c55e;--bpi-fold-3:#a855f7;--bpi-fold-4:#f59e0b;--bpi-fold-1-rgb:79,156,249;--bpi-fold-2-rgb:34,197,94;--bpi-fold-3-rgb:168,85,247;--bpi-fold-4-rgb:245,158,11}
-.bpi-fold{grid-column:1 / -1;margin-top:8px;border:1px solid var(--bpi-border-2);border-left:3px solid var(--bpi-border-2);border-radius:6px;background-color:transparent;transition:border-left-color .15s ease,background-color .15s ease}
+/* 收起时左侧竖条也按层级带一点淡色，展开后变成满色 */
+.bpi-fold{grid-column:1 / -1;margin-top:8px;border:1px solid var(--bpi-border-2);border-left:3px solid rgba(var(--bpi-fold-1-rgb),.35);border-radius:6px;background-color:transparent;transition:border-left-color .15s ease,background-color .15s ease}
+.bpi-fold .bpi-fold{border-left-color:rgba(var(--bpi-fold-2-rgb),.35)}
+.bpi-fold .bpi-fold .bpi-fold{border-left-color:rgba(var(--bpi-fold-3-rgb),.35)}
+.bpi-fold .bpi-fold .bpi-fold .bpi-fold{border-left-color:rgba(var(--bpi-fold-4-rgb),.35)}
 .bpi-fold[open]{border-left-color:var(--bpi-fold-1);background-color:rgba(var(--bpi-fold-1-rgb),.07)}
 .bpi-fold .bpi-fold[open]{border-left-color:var(--bpi-fold-2);background-color:rgba(var(--bpi-fold-2-rgb),.07)}
 .bpi-fold .bpi-fold .bpi-fold[open]{border-left-color:var(--bpi-fold-3);background-color:rgba(var(--bpi-fold-3-rgb),.07)}

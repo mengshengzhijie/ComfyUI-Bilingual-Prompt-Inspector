@@ -240,6 +240,7 @@ const CSS = `
   font-size: 13px;
   color: var(--muted);
   line-height: 1.75;
+  overflow-wrap: break-word;
   letter-spacing: .2px;
   opacity: 0;
   transition: opacity calc(.4s * var(--slow)) ease calc(.1s * var(--slow));
@@ -411,6 +412,13 @@ function ensureStyle() {
   shadow.appendChild(wrap);
   document.body.appendChild(node);
   return node;
+}
+
+// 颜文字中间常有空格，浏览器会在那里断行把它切成两半。
+// 把空格换成不换行空格，再用 word joiner（零宽、不可见）裹住首尾，整段就不会被拆开。
+const KAOMOJI = /(\([^()\n]{1,20}\)|（[^（）\n]{1,20}）)/g;
+function keepKaomojiTogether(text) {
+  return String(text ?? "").replace(KAOMOJI, (match) => `\u2060${match.replace(/ /g, "\u00A0")}\u2060`);
 }
 
 function buildCard(shadow, title) {
@@ -794,7 +802,7 @@ export function startGreeting({ title = "提醒" } = {}) {
   };
 
   const finishLoadingNow = (body) => {
-    dom.extra.textContent = String(body ?? "");
+    dom.extra.textContent = keepKaomojiTogether(body);
     // 量真实高度：先放开，量完压回当前高度，再让 finishLoading 做展开
     dom.notif.style.transition = "none";
     dom.notif.style.height = "auto";
@@ -1056,7 +1064,9 @@ function handleImageRule(gained) {
 let comfortOnError = false;
 let nudgeWhenIdle = false;
 const ERROR_CHANCE = 0.2; // 1/5 的失败才会被安慰一次
-const IDLE_MINUTES = 1;
+const IDLE_MINUTES = 2;
+// 打完招呼后这段时间内不再重复提醒，免得连续几次都听到同一句
+const NUDGE_COOLDOWN_MS = 10 * 60 * 1000;
 
 function onGenerationFailure() {
   if (!comfortOnError || !greetingEnabled()) return;
@@ -1103,6 +1113,7 @@ function watchRandom() {
 
 let lastActivityAt = Date.now();
 let idleNotified = false;
+let lastNudgeAt = 0;
 
 function watchIdle() {
   const bump = () => {
@@ -1116,7 +1127,9 @@ function watchIdle() {
   setInterval(() => {
     if (!nudgeWhenIdle || idleNotified || !greetingEnabled()) return;
     if (Date.now() - lastActivityAt < IDLE_MINUTES * 60 * 1000) return;
+    if (Date.now() - lastNudgeAt < NUDGE_COOLDOWN_MS) return;
     idleNotified = true;
+    lastNudgeAt = Date.now();
     showAiGreeting("idle");
   }, 15000);
 }
