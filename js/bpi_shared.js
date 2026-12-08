@@ -193,6 +193,32 @@ async function runInspectorAssistant(action, text, instruction = "", scene = "")
   return output.trim();
 }
 
+// 词库页「提示词优化」：一次问一条，返回分类和中文名建议。
+// 单独走一个接口而不是复用 assistant/run：那个恒返回纯文本，硬塞结构化会牵着
+// 所有调用方一起改；这里返回的就是两个字段。
+async function runCategoryAssistant(english, chinese, categories = []) {
+  const response = await bpiFetch(`${API_ROOT}/assistant/categorize`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ english, chinese, categories }),
+  });
+  const result = await response.json().catch(() => null);
+  if (!response.ok || !result?.success) {
+    const error = new Error(result?.error || "Assistant categorization failed");
+    error.status = response.status; // 429 = 插件自己的限流计数器，前端据此等待重试
+    throw error;
+  }
+  const category = String(result.data?.category ?? "").trim();
+  if (!category) throw new Error("Assistant returned no category");
+  return {
+    category,
+    chinese: String(result.data?.chinese ?? "").trim(),
+    // 白名单开着时后端会带回这两项：模型给了清单外的分类要提示用户自己定
+    rawCategory: String(result.data?.raw_category ?? "").trim(),
+    whitelisted: typeof result.data?.whitelisted === "boolean" ? result.data.whitelisted : null,
+  };
+}
+
 async function getAssistantConfig() {
   const response = await bpiFetch(`${API_ROOT}/assistant/config`);
   const result = await response.json();
@@ -753,6 +779,13 @@ function buildCategoryPicker({ initial = "", categories = [] } = {}) {
     destroy: () => document.removeEventListener("mousedown", onOutside, true),
     // 存回词库的是英文原值：显示用的「未分类」要还原，不然会多出一个中文分类
     value: () => (isUncategorized(input.value.trim()) ? UNCATEGORIZED : input.value.trim()),
+    // 逐条确认时切到下一条要换值：直接写 input，菜单一律收起来，别打断用户当前的操作
+    setValue: (next) => {
+      const value = categoryName(String(next ?? "").trim());
+      input.value = value;
+      setCustom(Boolean(value) && !catalog.some((entry) => categoryName(entry.name) === value));
+      closeMenu();
+    },
     // 候选是异步取来的，取到之后不能把用户的菜单硬弹开
     setCategories: (list) => {
       catalog = list;
@@ -1436,6 +1469,30 @@ function injectBpiStyles() {
     .bpi-switch-row input:checked ~ .bpi-switch-text{color:var(--bpi-status-error)}
     .bpi-switch-hint{display:none;font-size:11px;color:var(--bpi-status-error)}
     .bpi-switch-row input:checked ~ .bpi-switch-hint{display:inline}.bpi-switch-row.bpi-switch-accent input:checked + .bpi-switch-track{background-color:var(--bpm-accent);border-color:var(--bpm-accent-border)}.bpi-switch-row.bpi-switch-accent input:checked ~ .bpi-switch-text{color:var(--bpi-text)}
+    /* 分类白名单的胶囊区：点一下选中，描边比填充色更不容易跟主题打架 */
+    .bpi-category-chips{display:flex;flex-wrap:wrap;gap:6px;padding:7px 8px;min-height:36px;border:1px solid var(--bpi-border-2);border-radius:6px;background-color:var(--bpi-input-bg);align-content:flex-start}
+    .bpi-category-chip{display:inline-flex;align-items:center;padding:1px 10px;border:1px solid var(--bpi-border-2);border-radius:999px;background-color:var(--bpi-surface-2);color:var(--bpi-text);font:12px/1.7 ui-monospace,Consolas,monospace;cursor:pointer;user-select:none;white-space:nowrap}
+    .bpi-category-chip:hover{outline:1px solid var(--bpi-border-2);outline-offset:-1px}
+    .bpi-category-chip.bpi-category-chip-on{outline:2px solid var(--bpm-accent);outline-offset:-1px}
+    /* 「全部保存」跑完的结果窗口：宽高撑大，标题和按钮固定，中间表格自己滚 */
+    .bpi-summary-modal{width:min(960px,calc(100vw - 48px));height:82vh;max-height:82vh;display:flex;flex-direction:column;overflow:hidden;padding:0}
+    .bpi-summary-head{display:flex;align-items:center;gap:12px;padding:14px 18px;border-bottom:1px solid var(--bpi-border-3);flex:none}
+    .bpi-summary-title{font-size:15px;color:var(--bpi-text)}
+    .bpi-summary-stats{margin-left:auto;font-size:12px;color:var(--bpi-text-muted)}
+    .bpi-summary-body{flex:1;min-height:0;overflow:auto}
+    .bpi-summary-table{width:100%;border-collapse:collapse;font-size:12px}
+    .bpi-summary-table th{position:sticky;top:0;z-index:1;background-color:var(--bpi-surface-3);text-align:left;font-weight:400;color:var(--bpi-text-muted);padding:8px 14px;border-bottom:1px solid var(--bpi-border-3)}
+    /* 条目多的时候靠斑马纹分行：表头单独一层，所以奇数行从数据第一行开始算 */
+    .bpi-summary-table tbody tr:nth-child(odd){background-color:var(--bpi-surface-2)}
+    .bpi-summary-table td{padding:8px 14px;border-bottom:1px solid var(--bpi-border-3);color:var(--bpi-text);vertical-align:middle}
+    .bpi-summary-en{font-family:Consolas,monospace;word-break:break-all}
+    .bpi-summary-state{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+    .bpi-summary-state-ok{color:var(--bpi-status-ok)}
+    .bpi-summary-state-warn{color:var(--bpi-status-busy)}
+    .bpi-summary-state-fail{color:var(--bpi-status-error)}
+    .bpi-summary-chip{display:inline-block;padding:1px 9px;border:1px solid var(--bpi-border-2);border-radius:999px;background-color:var(--bpi-surface-2);color:var(--bpi-text);font-size:11px}
+    .bpi-summary-foot{flex:none;display:flex;align-items:center;gap:10px;padding:12px 18px;border-top:1px solid var(--bpi-border-3)}
+    .bpi-summary-note{font-size:12px;color:var(--bpi-text-muted);margin-right:auto}
     /* 设置面板里的输入框 / 下拉：直接用 ComfyUI 的字段底色与描边，取不到才用兜底值，
        免得暗色下我们的蓝灰底比面板亮一截、显得突兀 */
     .bpi-settings-form .bpi-form input,.bpi-settings-form .bpi-form select,.bpi-settings-form .bpi-form textarea{background-color:var(--p-textfield-background,var(--p-inputtext-background,var(--bpi-field-bg)));border-color:var(--p-textfield-border-color,var(--p-inputtext-border-color,var(--bpi-field-border)))}
@@ -1517,6 +1574,7 @@ export {
   applyBpiAppearance,
   bpiFetch,
   applyLanguageToDom,
+  buildCategoryPicker,
   buildTagFields,
   button,
   checkDuplicateTags,
@@ -1550,6 +1608,7 @@ export {
   openTagDialog,
   postUpstreamAction,
   savedPromptImageUrl,
+  runCategoryAssistant,
   runInspectorAssistant,
   saveAssistantConfig,
   savePreferences,
@@ -1563,6 +1622,7 @@ export {
   setText,
   setTitle,
   t,
+  tagCategoryCounts,
   testAssistantConnection,
   updateSavedPrompt,
 };

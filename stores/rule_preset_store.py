@@ -3,8 +3,11 @@
     data/rule_presets/openai/方案A.json
     data/rule_presets/ollama/本地 Qwen.json
 
-每个 json 里是四条规则：
-    { "translation": "...", "translate_optimize": "...", "optimization": "...", "natural": "..." }
+每个 json 里是五条规则：
+    { "translation": "...", "translate_optimize": "...", "optimization": "...", "natural": "...", "category": "..." }
+
+`category`（词库优化规则）是后加的，旧预设文件没这一项，载入时前端会跳过空值、
+保留用户当前写的那条，不会把它清空。
 
 刻意不塞进配置文件的单个 json：一套规则出问题时只影响它自己，也能直接拿去比对/分享。
 """
@@ -20,7 +23,7 @@ except ImportError:  # 测试里以单文件方式加载
 
 MAX_NAME_CHARS = 60
 MAX_RULE_CHARS = 20000
-RULE_KINDS = ("translation", "translate_optimize", "optimization", "natural")
+RULE_KINDS = ("translation", "translate_optimize", "optimization", "natural", "category")
 BACKENDS = ("openai", "ollama")
 
 _ILLEGAL_NAME_CHARS = set('\\/:*?"<>|')

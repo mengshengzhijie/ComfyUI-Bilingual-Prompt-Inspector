@@ -57,6 +57,17 @@ DEFAULT_NATURAL_RULE = """你是面向现代生图模型（Krea、FLUX、Qwen-Im
 对于明确为成年人的合法成人内容，准确保留相关描述，不弱化、不含糊替换，也不主动增加原文没有的成人内容；不得将未成年人或年龄不明确的人物成人化。
 用完整的英文句子输出，按语法正常使用逗号、句点和连接词；不要写成逗号分隔的标签列表，也不要使用括号权重、@ 画师前缀或尖括号语法。"""
 
+# 只给「词库页 → 提示词优化」用：一条词条问一次，输出两行固定格式。
+# 想限制分类数量、改分类叫法，都在设置里改这条，别动代码。
+DEFAULT_CATEGORY_RULE = """你是绘图提示词词条整理助手。用户会给出一条英文标签、它当前的中文名，以及这个用户词库里现有的分类清单。
+请判断这条标签最合适的分类，并在需要时给出更准确、更简洁的中文名。
+要求：
+1. 分类优先从现有分类清单里挑一个；清单里确实没有合适的，才新建一个 2 到 4 个字的中文分类名。
+2. 中文名要忠实原意，2 到 8 个字，不加解释、括号、书名号、引号或示例。
+3. 只输出下面两行，不要 Markdown、代码块、编号或任何多余的话：
+分类: <分类名>
+中文名: <中文名>"""
+
 DEFAULT_CONFIG = {
     "schema_version": 4,
     # 翻译/解释走哪个服务；OpenAI 兼容与 Ollama 本身就是两个平级选项
@@ -88,10 +99,22 @@ DEFAULT_CONFIG = {
     "openai_translate_optimize_rule": DEFAULT_TRANSLATE_OPTIMIZE_RULE,
     "openai_optimization_rule": DEFAULT_OPTIMIZATION_RULE,
     "openai_natural_rule": DEFAULT_NATURAL_RULE,
+    "openai_category_rule": DEFAULT_CATEGORY_RULE,
+    # 词库优化（分类）单独的温度：None = 跟随同后端的助手默认温度
+    "openai_category_temperature": None,
     "ollama_translation_rule": DEFAULT_TRANSLATION_RULE,
     "ollama_translate_optimize_rule": DEFAULT_TRANSLATE_OPTIMIZE_RULE,
     "ollama_optimization_rule": DEFAULT_OPTIMIZATION_RULE,
     "ollama_natural_rule": DEFAULT_NATURAL_RULE,
+    "ollama_category_rule": DEFAULT_CATEGORY_RULE,
+    "ollama_category_temperature": None,
+    # 分类白名单：全局一份，两个后端共用。开着时 AI 只能从这份清单里挑，不许新建；
+    # 关掉就是老行为——从词库现有分类里挑，找不到可以新建
+    "category_whitelist_enabled": False,
+    "category_whitelist": [],
+    # 预取：逐条确认时提前把后面几条问好，翻到那里就不用等。纯前端行为，全局一份
+    "category_prefetch_enabled": True,
+    "category_prefetch_count": 3,
 }
 
 # 规则按后端分成两套，遍历时统一用这两个前缀
@@ -99,7 +122,7 @@ AI_PROVIDER_PREFIXES = {"openai_compatible": "openai", "ollama": "ollama"}
 # translate_service 里属于 AI 的两个值，与 ai_provider 共用同一套前缀
 AI_SERVICES = frozenset(AI_PROVIDER_PREFIXES)
 TRANSLATE_SERVICES = frozenset({"dictionary", "baidu"}) | AI_SERVICES
-RULE_KEYS = ("translation_rule", "translate_optimize_rule", "optimization_rule", "natural_rule")
+RULE_KEYS = ("translation_rule", "translate_optimize_rule", "optimization_rule", "natural_rule", "category_rule")
 
 BAIDU_TRANSLATE_ENDPOINT = "https://fanyi-api.baidu.com/api/trans/vip/translate"
 
@@ -601,6 +624,7 @@ class AssistantStore:
             defaults[f"default_{prefix}_translate_optimize_rule"] = DEFAULT_TRANSLATE_OPTIMIZE_RULE
             defaults[f"default_{prefix}_optimization_rule"] = DEFAULT_OPTIMIZATION_RULE
             defaults[f"default_{prefix}_natural_rule"] = DEFAULT_NATURAL_RULE
+            defaults[f"default_{prefix}_category_rule"] = DEFAULT_CATEGORY_RULE
         return {
             key: config[key] for key in DEFAULT_CONFIG if key not in ("openai_api_key", "baidu_secret_key")
         } | {
@@ -637,6 +661,7 @@ class AssistantStore:
             ollama_base_url = DEFAULT_CONFIG["ollama_base_url"]
         models = {}
         numbers = {}
+        category_temperatures = {}
         for prefix in ("openai", "ollama"):
             models[prefix] = str(payload.get(f"{prefix}_model", current[f"{prefix}_model"])).strip()
             if len(models[prefix]) > 300:
@@ -652,6 +677,18 @@ class AssistantStore:
                 raise ValueError("温度必须在 0 到 2 之间")
             if not 5 <= numbers[prefix][1] <= 600:
                 raise ValueError("超时时间必须在 5 到 600 秒之间")
+            # 词库优化可以单独给温度；空值 / null 表示跟随上面那个助手默认温度
+            raw_temperature = payload.get(f"{prefix}_category_temperature", current.get(f"{prefix}_category_temperature"))
+            if raw_temperature in (None, ""):
+                category_temperatures[prefix] = None
+            else:
+                try:
+                    value = float(raw_temperature)
+                except (TypeError, ValueError) as error:
+                    raise ValueError("词库优化温度必须是数字") from error
+                if not 0 <= value <= 2:
+                    raise ValueError("词库优化温度必须在 0 到 2 之间")
+                category_temperatures[prefix] = value
         # OpenAI key：只在「地址变了」或显式清除时清，切翻译服务 / 切后端绝不清
         openai_api_key = "" if openai_base_url != self._normalize_base_url(current["openai_base_url"]) else current.get("openai_api_key", "")
         if payload.get("clear_openai_api_key"):
@@ -684,6 +721,32 @@ class AssistantStore:
         language = str(payload.get("language", current.get("language", "auto"))).strip().lower()
         if language not in {"auto", "zh", "en"}:
             raise ValueError("界面语言仅支持 auto / zh / en")
+        # 白名单是全局的：两个后端共用一份，所以不带 openai_ / ollama_ 前缀
+        whitelist_enabled = bool(payload.get("category_whitelist_enabled", current.get("category_whitelist_enabled", False)))
+        raw_whitelist = payload.get("category_whitelist", current.get("category_whitelist", []))
+        if isinstance(raw_whitelist, str):
+            raw_whitelist = re.split(r"[\n,，、;；]+", raw_whitelist)
+        if not isinstance(raw_whitelist, (list, tuple)):
+            raise ValueError("分类白名单必须是数组或逗号分隔文本")
+        whitelist = []
+        for item in raw_whitelist:
+            name = str(item or "").strip()
+            if not name:
+                continue
+            if len(name) > 20:
+                raise ValueError("分类名不能超过 20 个字符")
+            if name not in whitelist:
+                whitelist.append(name)
+        if len(whitelist) > 50:
+            raise ValueError("分类白名单最多 50 项")
+        # 预取条数：只影响前端提前发几次请求，跟后端无关
+        prefetch_enabled = bool(payload.get("category_prefetch_enabled", current.get("category_prefetch_enabled", True)))
+        try:
+            prefetch_count = int(payload.get("category_prefetch_count", current.get("category_prefetch_count", 3)))
+        except (TypeError, ValueError) as error:
+            raise ValueError("预取条数必须是整数") from error
+        if not 1 <= prefetch_count <= 10:
+            raise ValueError("预取条数必须在 1 到 10 之间")
         result = {
             "schema_version": 4,
             "translate_service": translate_service,
@@ -693,15 +756,21 @@ class AssistantStore:
             "openai_api_key": openai_api_key,
             "openai_temperature": numbers["openai"][0],
             "openai_timeout_seconds": numbers["openai"][1],
+            "openai_category_temperature": category_temperatures["openai"],
             "ollama_base_url": ollama_base_url,
             "ollama_model": models["ollama"],
             "ollama_temperature": numbers["ollama"][0],
             "ollama_timeout_seconds": numbers["ollama"][1],
+            "ollama_category_temperature": category_temperatures["ollama"],
             "baidu_appid": baidu_appid,
             "baidu_secret_key": baidu_secret,
             "baidu_qps": baidu_qps,
             "appearance": appearance,
             "language": language,
+            "category_whitelist_enabled": whitelist_enabled,
+            "category_whitelist": whitelist,
+            "category_prefetch_enabled": prefetch_enabled,
+            "category_prefetch_count": prefetch_count,
             "baidu_credential_binding": baidu_credential_binding,
             "openai_credential_binding": openai_credential_binding,
             "installation_id": self.installation_id,

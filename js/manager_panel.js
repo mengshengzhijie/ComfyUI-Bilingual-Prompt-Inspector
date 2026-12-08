@@ -17,6 +17,7 @@ import {
   MANAGER_OPEN_EVENT,
   MANAGER_TAB_ID,
   button,
+  buildCategoryPicker,
   deleteCommunityPack,
   deletePersonalTag,
   downloadJson,
@@ -36,9 +37,11 @@ import {
   loadDictionary,
   loadPreferences,
   openTagDialog,
+  runCategoryAssistant,
   runInspectorAssistant,
   saveAssistantConfig,
   savePreferences,
+  saveTag,
   searchLargeDictionary,
   setLanguageMode,
   setLargeDictionaryEnabled,
@@ -47,6 +50,7 @@ import {
   setText,
   setTitle,
   t,
+  tagCategoryCounts,
   testAssistantConnection,
 } from "./bpi_shared.js";
 import { createLibraryView, openLibraryItemDialog } from "./bpi_library.js";
@@ -86,6 +90,10 @@ const manager = {
   loaded: false,
   favoritesLoaded: false,
   tagManagerNodeId: null,
+  // 词库页的两个筛选：状态存在这里而不是从 <select> 现读 —— 下拉每次渲染都会
+  // replaceChildren，重建那一瞬间 value 是空的，读 DOM 就会把「个人」冲回「全部」
+  sourceFilter: "all",
+  categoryFilter: "all",
   largeMatches: [],
   largeQuery: "",
   largeLoading: false,
@@ -153,7 +161,7 @@ const refresh = async (notifyPeers = true) => {
 };
 
 function rebuildSourceOptions() {
-  const current = refs.source.value;
+  const current = manager.sourceFilter;
   refs.source.replaceChildren();
   const options = [
     ["all", "All Packs"],
@@ -172,7 +180,9 @@ function rebuildSourceOptions() {
     option.value = value;
     refs.source.appendChild(option);
   }
-  refs.source.value = options.some(([value]) => value === current) ? current : "all";
+  // 选项没了（词包被删/停用）才退回「全部」，否则原样保住用户选的
+  manager.sourceFilter = options.some(([value]) => value === current) ? current : "all";
+  refs.source.value = manager.sourceFilter;
 }
 
 // 自然语言跟普通标签分类不是一个层级，按拼音排会掉到很后面；
@@ -183,7 +193,7 @@ function isNaturalCategory(name) {
 }
 
 function rebuildCategoryOptions() {
-  const current = refs.category.value;
+  const current = manager.categoryFilter;
   refs.category.replaceChildren();
   const all = element("option", "", "All Categories");
   all.value = "all";
@@ -194,7 +204,8 @@ function rebuildCategoryOptions() {
     option.value = category;
     refs.category.appendChild(option);
   }
-  refs.category.value = [...refs.category.options].some((option) => option.value === current) ? current : "all";
+  manager.categoryFilter = [...refs.category.options].some((option) => option.value === current) ? current : "all";
+  refs.category.value = manager.categoryFilter;
 }
 
 function deleteMachineTranslation(key) {
@@ -243,13 +254,520 @@ async function retranslateMachineRow(row) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 提示词优化：给勾选的个人词条逐条问 AI，确认一条存一条
+// ---------------------------------------------------------------------------
+
+// 「未分类」的判定：空值、插件自己的 Uncategorized、中文「未分类」，还有后端把
+// 空分类落库时写的「自定义」——它没有独立语义，同样是没分类的产物。
+const isUncategorizedTag = (category) => {
+  const value = String(category ?? "").trim();
+  return !value || value === "Uncategorized" || value === "未分类" || value === "自定义";
+};
+
+const waitFor = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// 逐条确认弹窗。items 里只放个人词库条目：内置/词包/大词库是只读的，
+// 要改它们的分类只能覆盖成个人词条，那是用户自己的决定，不在这里偷偷做。
+function openCategoryOptimizeDialog(items, { whitelist = [], prefetch = 0 } = {}) {
+  // 白名单开着时候选就是白名单本身；关着就照旧从词库现有分类里挑
+  const candidates = whitelist.length ? whitelist : tagCategoryCounts(manager.data).map((entry) => entry.name);
+  const shade = element("div", "bpi-modal-shade");
+  const modal = element("div", "bpi-modal");
+  const title = element("h3", "");
+  const form = element("div", "bpi-form");
+
+  // 英文只读：这一页只调分类和中文名，改英文该去「编辑」弹窗
+  const englishText = element("span", "bpi-field-static");
+  form.append(element("label", "", "英文"), englishText);
+
+  const chineseLabel = element("label", "", "中文名");
+  const chineseInput = element("input");
+  chineseInput.id = "bpi-field-category-chinese";
+  chineseInput.autocomplete = "off";
+  chineseLabel.htmlFor = chineseInput.id;
+  form.append(chineseLabel, chineseInput);
+
+  const categoryLabel = element("label", "", "分类");
+  const picker = buildCategoryPicker({ categories: candidates });
+  form.append(categoryLabel, picker.root);
+
+  // 状态行：AI 在跑 / 返回异常 / 建议了什么，都写在这一行，不另开提示
+  const note = element("div", "bpi-config-note");
+  note.style.gridColumn = "1 / -1";
+  form.appendChild(note);
+
+  const actions = element("div", "bpi-modal-actions");
+  const cancelButton = button("取消", () => close());
+  const skipButton = button("跳过", () => skipCurrent());
+  const saveButton = button("保存", () => saveCurrent(), "bpi-primary");
+  const saveAllButton = button("全部保存", () => armSaveAll());
+
+  const results = new Map();
+  const failures = new Map();
+  // 同一条不重复发：预取和当前条可能同时想要同一条，共用一次请求
+  const inflight = new Map();
+  // 所有请求排一条队：后端并发只有 2 个槽，前端也不该一次打好几个
+  let queue = Promise.resolve();
+  let index = 0;
+  // 等的是哪一条，而不是「有没有在等」：跳过之后上一条的结果回来，
+  // 不能把屏幕上这一条的「分析中」状态顺手清掉
+  let pendingKey = null;
+  let cancelled = false;
+  let saved = 0;
+  let skipped = 0;
+  let failed = 0;
+  // 全部保存时一条一条记下来，跑完用它填结果窗口
+  const outcomes = [];
+  let armed = false;
+  let armTimer = 0;
+  let onKey = null;
+
+  const currentItem = () => items[index];
+
+  const setNote = (message, { warn = false, retry = false } = {}) => {
+    note.replaceChildren();
+    note.classList.toggle("bpi-config-note-warn", warn);
+    note.appendChild(element("span", "", message));
+    if (retry) {
+      const retryButton = button("重试", () => retryCurrent(), "bpi-mini");
+      retryButton.style.marginLeft = "8px";
+      note.appendChild(retryButton);
+    }
+  };
+
+  const syncButtons = () => {
+    saveButton.disabled = !picker.value() || !chineseInput.value.trim();
+  };
+
+  // 建议只在用户还没动手时填：正在改中文名的人，不该被迟到的 AI 结果覆盖
+  const applySuggestion = (item, suggestion) => {
+    const typed = chineseInput.value.trim();
+    const original = String(item.tag.chinese ?? "").trim();
+    if (!typed || typed === original) chineseInput.value = suggestion.chinese || original;
+    if (!picker.value()) picker.setValue(suggestion.category);
+  };
+
+  const renderCurrent = () => {
+    const item = currentItem();
+    if (!item) return;
+    const suggestion = results.get(item.key);
+    const failure = failures.get(item.key);
+    if (suggestion) applySuggestion(item, suggestion);
+    if (pendingKey === item.key) {
+      setNote("AI 正在分析…");
+    } else if (failure) {
+      setNote(`AI 返回异常：${failure}`, { warn: true, retry: true });
+    } else if (suggestion) {
+      const chineseHint = suggestion.chinese ? `中文名「${suggestion.chinese}」` : "中文名沿用原来的";
+      if (suggestion.whitelisted === false) {
+        // 白名单开着但模型没听话：不拦，把选择权交回给用户
+        setNote(`「${suggestion.category}」不在白名单里，用不用你定｜${chineseHint}`, { warn: true });
+      } else if (suggestion.rawCategory && suggestion.rawCategory !== suggestion.category) {
+        setNote(`AI 给「${suggestion.rawCategory}」，已归到白名单的「${suggestion.category}」｜${chineseHint}`);
+      } else {
+        const isNew = !candidates.includes(suggestion.category);
+        setNote(`AI 建议：分类「${suggestion.category}」${isNew ? "（词库里还没有这个分类）" : ""}｜${chineseHint}`);
+      }
+    } else {
+      setNote("可以自己填分类后保存，或点「跳过」");
+    }
+    syncButtons();
+  };
+
+  // 切到下一条：先把两个输入框重置成这条原始值，再让 renderCurrent 决定要不要等 AI
+  const selectCurrent = () => {
+    const item = currentItem();
+    if (!item) return;
+    setText(title, `提示词优化 ${index + 1} / ${items.length}`);
+    setText(englishText, item.tag.english);
+    chineseInput.value = item.tag.chinese ?? "";
+    picker.setValue("");
+    renderCurrent();
+  };
+
+  // 预取窗口：当前条之后 n 条。窗口滑走后，排队里的旧任务直接作废
+  const prefetchCount = Math.max(0, Math.min(10, Math.round(Number(prefetch) || 0)));
+  const isPrefetchStale = (item) => {
+    const at = items.indexOf(item);
+    return at <= index || at > index + prefetchCount;
+  };
+
+  const runRequest = async (item, background) => {
+    if (cancelled) return null;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        const suggestion = await runCategoryAssistant(item.tag.english, item.tag.chinese ?? "", candidates);
+        results.set(item.key, suggestion);
+        failures.delete(item.key);
+        return suggestion;
+      } catch (error) {
+        // 撞到插件自己的「30 次 / 60 秒」就等窗口滑过去再试，别直接算失败
+        if (error.status === 429 && attempt < 3 && !cancelled) {
+          // 后台预取撞限流就直接放掉：不占着排队，用户真翻到时会重新问
+          if (background) return null;
+          if (currentItem()?.key === item.key) setNote("请求太频繁，等待自动重试…");
+          await waitFor(15000);
+          if (cancelled) return null;
+          continue;
+        }
+        failures.set(item.key, error.message);
+        return null;
+      }
+    }
+    return null;
+  };
+
+  const requestFor = (item, background = false) => {
+    const cached = results.get(item.key);
+    if (cached) return Promise.resolve(cached);
+    const running = inflight.get(item.key);
+    if (running) return running;
+    const task = queue.then(() => {
+      // 后台预取：窗口已经滑走了就别再问，更别把用户正要看的那条堵在队列后面
+      if (background && (cancelled || isPrefetchStale(item))) return null;
+      return runRequest(item, background);
+    });
+    // 队尾吞掉异常：一条失败不该把后面整队卡住
+    queue = task.then(() => {}, () => {});
+    const done = () => inflight.delete(item.key);
+    task.then(done, done);
+    inflight.set(item.key, task);
+    return task;
+  };
+
+  // 预取：把当前条之后 n 条提前问好。一条一条排队，不跟前一条抢并发
+  const prefetchNext = async () => {
+    if (cancelled || !prefetchCount) return;
+    const item = items.find((entry, at) => at > index && at <= index + prefetchCount
+      && !results.has(entry.key) && !failures.has(entry.key) && !inflight.has(entry.key));
+    if (!item) return;
+    await requestFor(item, true);
+    if (!cancelled) prefetchNext();
+  };
+
+  const loadCurrent = async () => {
+    const item = currentItem();
+    if (!item || results.has(item.key) || failures.has(item.key)) {
+      renderCurrent();
+      prefetchNext();
+      return;
+    }
+    pendingKey = item.key;
+    renderCurrent();
+    await requestFor(item);
+    if (pendingKey === item.key) pendingKey = null;
+    if (!cancelled && currentItem()?.key === item.key) renderCurrent();
+    // 当前条问完再往下铺，免得和它在同一时刻挤两个请求
+    prefetchNext();
+  };
+
+  const retryCurrent = async () => {
+    const item = currentItem();
+    if (!item || pendingKey === item.key) return;
+    failures.delete(item.key);
+    results.delete(item.key);
+    await loadCurrent();
+  };
+
+  const advance = () => {
+    if (index >= items.length - 1) {
+      finish();
+      return;
+    }
+    index += 1;
+    selectCurrent();
+    loadCurrent();
+  };
+
+  const saveCurrent = async () => {
+    const item = currentItem();
+    if (!item) return;
+    const category = String(picker.value() || "").trim();
+    const chinese = String(chineseInput.value || "").trim();
+    if (!category) {
+      setStatus("先填一个分类再保存", "error");
+      return;
+    }
+    if (!chinese) {
+      setStatus("中文名不能为空", "error");
+      return;
+    }
+    saveButton.disabled = true;
+    try {
+      await saveTag({ ...item.tag, category, chinese });
+      item.tag = { ...item.tag, category, chinese };
+      saved += 1;
+      advance();
+    } catch (error) {
+      setStatus(error.message, "error");
+      syncButtons();
+    }
+  };
+
+  const skipCurrent = () => {
+    if (currentItem()) skipped += 1;
+    advance();
+  };
+
+  const disarmSaveAll = () => {
+    armed = false;
+    clearTimeout(armTimer);
+    setText(saveAllButton, "全部保存");
+    saveAllButton.classList.remove("bpi-danger");
+  };
+
+  // 「全部保存」要按两次：第一次只是把按钮变成确认态，3 秒没点就自己收回
+  const armSaveAll = () => {
+    if (armed) {
+      saveAllRemaining();
+      return;
+    }
+    armed = true;
+    setText(saveAllButton, `再点一次（剩余 ${items.length - index} 条）`);
+    saveAllButton.classList.add("bpi-danger");
+    armTimer = setTimeout(disarmSaveAll, 3000);
+  };
+
+  const saveAllRemaining = async () => {
+    disarmSaveAll();
+    saveAllButton.disabled = true;
+    for (let cursor = index; cursor < items.length; cursor += 1) {
+      if (cancelled) return;
+      const item = items[cursor];
+      let category;
+      let chinese;
+      // 当前这条用屏幕上显示的值：用户可能已经改过 AI 的建议
+      if (cursor === index) {
+        category = String(picker.value() || "").trim();
+        chinese = String(chineseInput.value || "").trim();
+      } else {
+        const suggestion = results.get(item.key) ?? await requestFor(item);
+        if (cancelled) return;
+        category = String(suggestion?.category ?? "").trim();
+        chinese = String(suggestion?.chinese ?? "").trim() || String(item.tag.chinese ?? "").trim();
+      }
+      if (!category || !chinese) {
+        skipped += 1;
+        continue;
+      }
+      try {
+        await saveTag({ ...item.tag, category, chinese });
+        item.tag = { ...item.tag, category, chinese };
+        saved += 1;
+        // 白名单开着、AI 给的分类不在清单里：存是存了，但要让人事后能看见
+        const suggestion = results.get(item.key);
+        outcomes.push({
+          english: item.tag.english,
+          category,
+          chinese,
+          status: suggestion?.whitelisted === false ? "warning" : "saved",
+        });
+      } catch (error) {
+        failed += 1;
+        outcomes.push({
+          english: item.tag.english,
+          category,
+          chinese,
+          status: "failed",
+          reason: error.message,
+        });
+      }
+      setText(saveAllButton, `保存中 ${saved} / ${items.length}`);
+    }
+    finishWithSummary();
+  };
+
+  const close = () => {
+    if (cancelled) return;
+    cancelled = true;
+    clearTimeout(armTimer);
+    if (onKey) document.removeEventListener("keydown", onKey, true);
+    picker.destroy();
+    shade.remove();
+    // 存过才刷新：单纯取消不动列表，勾选状态也保持原样
+    if (saved > 0) refresh();
+  };
+
+  const finish = () => {
+    close();
+    const parts = [`已保存 ${saved} 条`];
+    if (skipped) parts.push(`跳过 ${skipped} 条`);
+    setStatus(parts.join("，"), "ok");
+  };
+
+  // 全部保存跑完：状态栏报一句，同时把每条的结果摊开在结果窗口里
+  const finishWithSummary = () => {
+    close();
+    const parts = [`已保存 ${saved} 条`];
+    if (skipped) parts.push(`跳过 ${skipped} 条`);
+    if (failed) parts.push(`失败 ${failed} 条`);
+    setStatus(parts.join("，"), failed ? "error" : "ok");
+    openCategorySummaryWindow(outcomes, { saved, skipped, failed });
+  };
+
+  onKey = (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      close();
+    }
+  };
+
+  chineseInput.addEventListener("input", syncButtons);
+  picker.root.addEventListener("input", syncButtons, true);
+  actions.append(cancelButton, skipButton, saveButton, saveAllButton);
+  modal.append(title, form, actions);
+  shade.appendChild(modal);
+  document.body.appendChild(shade);
+  document.addEventListener("keydown", onKey, true);
+  shade.addEventListener("mousedown", (event) => {
+    if (event.target === shade) close();
+  });
+  modal.addEventListener("mousedown", (event) => event.stopPropagation());
+  selectCurrent();
+  loadCurrent();
+}
+
+// 「全部保存」跑完之后的结果窗口：一条一行，谁成功了、最后写进去的分类和中文名是什么。
+// 失败的行把原因写在中文名那一列，省得再猜「为什么这条没成功」。
+const SUMMARY_STATES = {
+  saved: ["bpi-summary-state-ok", "已保存", "M2 7.4 L5.2 10.6 L12 3.8"],
+  warning: ["bpi-summary-state-warn", "已保存 · 不在白名单", "M7 3.2 L7 8 M7 10.6 L7 11"],
+  failed: ["bpi-summary-state-fail", "失败", "M3.4 3.4 L10.6 10.6 M10.6 3.4 L3.4 10.6"],
+};
+
+function summaryStateCell(row) {
+  const [className, label, pathData] = SUMMARY_STATES[row.status] ?? SUMMARY_STATES.saved;
+  const cell = element("td");
+  const wrap = element("span", `bpi-summary-state ${className}`);
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 14 14");
+  svg.setAttribute("width", "14");
+  svg.setAttribute("height", "14");
+  const circle = document.createElementNS(ns, "circle");
+  circle.setAttribute("cx", "7");
+  circle.setAttribute("cy", "7");
+  circle.setAttribute("r", "6");
+  circle.setAttribute("fill", "none");
+  circle.setAttribute("stroke", "currentColor");
+  circle.setAttribute("stroke-width", "1.2");
+  const mark = document.createElementNS(ns, "path");
+  mark.setAttribute("d", pathData);
+  mark.setAttribute("fill", "none");
+  mark.setAttribute("stroke", "currentColor");
+  mark.setAttribute("stroke-width", "1.3");
+  mark.setAttribute("stroke-linecap", "round");
+  mark.setAttribute("stroke-linejoin", "round");
+  svg.append(circle, mark);
+  wrap.append(svg, element("span", "", label));
+  cell.appendChild(wrap);
+  return cell;
+}
+
+function openCategorySummaryWindow(rows, stats) {
+  const shade = element("div", "bpi-modal-shade");
+  const modal = element("div", "bpi-modal bpi-summary-modal");
+  const head = element("div", "bpi-summary-head");
+  const counts = [`成功 ${stats.saved}`];
+  if (stats.skipped) counts.push(`跳过 ${stats.skipped}`);
+  if (stats.failed) counts.push(`失败 ${stats.failed}`);
+  head.append(
+    element("span", "bpi-summary-title", "提示词优化完成"),
+    element("span", "bpi-summary-stats", counts.join(" · ")),
+  );
+
+  const body = element("div", "bpi-summary-body");
+  if (rows.length) {
+    const table = element("table", "bpi-summary-table");
+    const thead = element("thead");
+    const headRow = element("tr");
+    for (const label of ["状态", "英文标签", "分类", "中文名"]) headRow.appendChild(element("th", "", label));
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+    // 数据放进 tbody：斑马纹按 tbody 里的行数算，不会把表头算进去
+    const tbody = element("tbody");
+    for (const row of rows) {
+      const tr = element("tr");
+      tr.appendChild(summaryStateCell(row));
+      tr.appendChild(element("td", "bpi-summary-en", row.english));
+      const categoryCell = element("td");
+      if (row.category) categoryCell.appendChild(element("span", "bpi-summary-chip", row.category));
+      else categoryCell.textContent = "—";
+      tr.appendChild(categoryCell);
+      const chineseCell = element("td");
+      if (row.status === "failed") {
+        chineseCell.textContent = row.reason || "请求失败";
+        chineseCell.classList.add("bpi-summary-state-fail");
+      } else {
+        chineseCell.textContent = row.chinese || "—";
+      }
+      tr.appendChild(chineseCell);
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    body.appendChild(table);
+  } else {
+    body.appendChild(element("div", "bpi-config-note", "这一批没有成功保存的条目"));
+  }
+
+  const foot = element("div", "bpi-summary-foot");
+  foot.append(element("span", "bpi-summary-note", "关闭后词库列表会自动刷新"));
+  const close = () => shade.remove();
+  foot.appendChild(button("关闭", close, "bpi-primary"));
+  modal.append(head, body, foot);
+  shade.appendChild(modal);
+  document.body.appendChild(shade);
+  shade.addEventListener("mousedown", (event) => {
+    if (event.target === shade) close();
+  });
+  modal.addEventListener("mousedown", (event) => event.stopPropagation());
+}
+
+// 词库页底部按钮：把勾选的个人词条交给 AI 补分类。只读条目选中了也跳过，
+// 单笔提示一句，别让用户以为点了没反应。
+const startCategoryOptimize = async () => {
+  const selected = managerRows().filter((row) => manager.selected.has(`${row.kind}:${row.key}`));
+  const personal = selected.filter((row) => row.kind === "personal");
+  if (!personal.length) {
+    setStatus("先在列表里勾选要优化的个人词库条目", "error");
+    return;
+  }
+  // 白名单是全局配置：每次点都重新读一遍，设置里改完保存就立刻生效
+  let whitelist = [];
+  let whitelistEnabled = false;
+  let prefetch = 0;
+  try {
+    const settings = await getAssistantConfig();
+    whitelistEnabled = Boolean(settings.category_whitelist_enabled);
+    if (whitelistEnabled) {
+      whitelist = (settings.category_whitelist ?? [])
+        .map((name) => String(name ?? "").trim())
+        .filter(Boolean);
+    }
+    // 预取默认开 3 条；关掉就是一条一条等
+    if (settings.category_prefetch_enabled !== false) {
+      prefetch = Math.max(1, Math.min(10, Number(settings.category_prefetch_count) || 3));
+    }
+  } catch {
+    // 配置读不到就当都没开，退回最原始的行为
+  }
+  if (whitelistEnabled && !whitelist.length) {
+    setStatus("白名单是空的：先在设置里填几个分类，或把开关关掉", "error");
+    return;
+  }
+  const readonlyCount = selected.length - personal.length;
+  if (readonlyCount) setStatus(`已跳过 ${readonlyCount} 条非个人词库条目`, "ok");
+  openCategoryOptimizeDialog(personal.map((row) => ({ key: row.key, tag: { ...row.tag } })), { whitelist, prefetch });
+};
+
 function renderRows() {
   if (!refs.rows) return;
   rebuildSourceOptions();
   rebuildCategoryOptions();
   const query = refs.search.value.trim().toLowerCase();
-  const category = refs.category.value;
-  const source = refs.source.value;
+  const category = manager.categoryFilter;
+  const source = manager.sourceFilter;
   const rows = managerRows().filter((row) => {
     if (source === "natural" && !row.tag.natural) return false;
     if (source === "favorites" && !isFavorite(row.tag.english)) return false;
@@ -273,9 +791,34 @@ function renderRows() {
     }
     renderRows();
   });
+  // 「未分类」只数个人词库：内置/词包/大词库是只读的，给它们补分类得覆盖成
+  // 个人词条，那是另一件事，不该混在这个一键勾选里
+  const uncategorized = rows.filter((row) => row.kind === "personal" && isUncategorizedTag(row.tag.category));
+  const uncategorizedIds = uncategorized.map((row) => `personal:${row.key}`);
+  const uncategorizedToggle = element("input");
+  uncategorizedToggle.type = "checkbox";
+  uncategorizedToggle.style.cssText = "margin:0;accent-color:#3f83ba";
+  uncategorizedToggle.checked = uncategorizedIds.length > 0
+    && uncategorizedIds.every((id) => manager.selected.has(id));
+  uncategorizedToggle.disabled = uncategorizedIds.length === 0;
+  uncategorizedToggle.addEventListener("change", () => {
+    for (const id of uncategorizedIds) {
+      if (uncategorizedToggle.checked) manager.selected.add(id);
+      else manager.selected.delete(id);
+    }
+    renderRows();
+  });
+  // 跟「全选」一样是开关，不是按钮：文字包在 label 里，点字也能勾
+  const uncategorizedLabel = element("label");
+  uncategorizedLabel.style.cssText = "display:inline-flex;align-items:center;gap:5px;cursor:pointer;user-select:none";
+  setTitle(uncategorizedLabel, "勾上就把当前列表里所有未分类的个人词条全选上");
+  uncategorizedLabel.append(uncategorizedToggle, element("span", "", `未分类 ${uncategorized.length}`));
   const header = element("div", "bpm-row");
   const headerTop = element("div", "bpm-row-top");
-  headerTop.append(selectAll, element("span", "bpm-row-en", `Select all (${rows.length} items)`));
+  const selectAllText = element("span", "bpm-row-en", `Select all (${rows.length} items)`);
+  // 表头这一行两个开关要挨着：不让带 flex:1 的文字把后面的开关推到最右边
+  selectAllText.style.flex = "none";
+  headerTop.append(selectAll, selectAllText, uncategorizedLabel);
   header.appendChild(headerTop);
   refs.rows.appendChild(header);
   for (const row of rows) {
@@ -1298,11 +1841,17 @@ async function buildAssistantForm(host, loading) {
   presetLine.append(lmStudioPreset, element("span", "bpi-config-note", "Connects to localhost:1234 by default; no external API required."));
   form.append(presetLine);
   openaiOnly.push(presetLine);
+  // 温度只标个「0–2」太省事：两端各是什么效果说清楚，省得用户来回复试
+  const TEMPERATURE_HINT = "温度范围 0 到 2：数值越低越稳定，同一输入更容易得到相同结果；越高越发散，可能更有想法，也更容易跑题。";
   const openaiTemperature = addField(openaiOnly, "Temperature", "assistant-openai-temperature", config.openai_temperature, "0–2");
   openaiTemperature.type = "number";
   openaiTemperature.min = "0";
   openaiTemperature.max = "2";
   openaiTemperature.step = "0.05";
+  const openaiTempNote = element("div", "bpi-config-note", TEMPERATURE_HINT);
+  openaiTempNote.style.gridColumn = "1 / -1";
+  form.append(openaiTempNote);
+  openaiOnly.push(openaiTempNote);
   const openaiTimeout = addField(openaiOnly, "Timeout (s)", "assistant-openai-timeout", config.openai_timeout_seconds, "5–600");
   openaiTimeout.type = "number";
   openaiTimeout.min = "5";
@@ -1353,6 +1902,10 @@ async function buildAssistantForm(host, loading) {
   ollamaTemperature.min = "0";
   ollamaTemperature.max = "2";
   ollamaTemperature.step = "0.05";
+  const ollamaTempNote = element("div", "bpi-config-note", TEMPERATURE_HINT);
+  ollamaTempNote.style.gridColumn = "1 / -1";
+  form.append(ollamaTempNote);
+  ollamaOnly.push(ollamaTempNote);
   const ollamaTimeout = addField(ollamaOnly, "Timeout (s)", "assistant-ollama-timeout", config.ollama_timeout_seconds, "5–600");
   ollamaTimeout.type = "number";
   ollamaTimeout.min = "5";
@@ -1395,9 +1948,233 @@ async function buildAssistantForm(host, loading) {
     return { fold, body, toolbar, grid };
   };
   // 规则编辑和保存是两件事：改完不点保存，刷新或执行翻译时用的还是旧规则
-  const RULE_SAVE_HINT = "修改需保存后生效；未保存的规则不参与翻译";
+  const RULE_SAVE_HINT = "修改需保存后生效；未保存的规则不会被使用";
   const openaiRulesFold = addRuleFold(openaiOnly, "AI 规则", RULE_SAVE_HINT);
   const ollamaRulesFold = addRuleFold(ollamaOnly, "AI 规则", RULE_SAVE_HINT);
+
+  // 分类白名单：全局一份，两个后端共用。两个「词库优化规则」折叠块里各渲染一套控件，
+  // 但都写回同一份 state —— 切后端时看到的是同一份清单，不会各改各的。
+  const whitelistState = {
+    enabled: Boolean(config.category_whitelist_enabled),
+    names: (config.category_whitelist ?? []).map((name) => String(name).trim()).filter(Boolean),
+    controls: [],
+  };
+  const updateWhitelist = (mutate) => {
+    mutate(whitelistState.names);
+    for (const control of whitelistState.controls) control.sync();
+  };
+  // 「默认」按这套填：都取自词库现成分类的名字，AI 归过去不用另造新分类
+  const DEFAULT_CATEGORIES = ["质量", "人物数量", "人物", "表情", "姿势", "服装", "发型", "背景与环境", "光照", "构图", "风格", "负面词"];
+  // 预取也是全局一份：逐条确认最费时间的是等 AI，提前把后面几条问好，
+  // 翻到那里结果已经在手里。两个折叠块各渲染一套，共用同一份 state。
+  const prefetchState = {
+    enabled: config.category_prefetch_enabled !== false,
+    count: Number(config.category_prefetch_count ?? 3) || 3,
+    controls: [],
+  };
+  const clampPrefetch = (value) => Math.max(1, Math.min(10, Math.round(Number(value) || 3)));
+  const buildPrefetchRow = () => {
+    const row = element("div", "bpi-switch-line");
+    const label = element("label", "bpi-switch-row bpi-switch-accent");
+    const toggle = element("input", "bpi-switch");
+    toggle.type = "checkbox";
+    const track = element("span", "bpi-switch-track");
+    track.appendChild(element("span", "bpi-switch-thumb"));
+    label.append(toggle, track, element("span", "bpi-switch-text", "预先请求下几条"));
+    const input = element("input", "bpi-mode");
+    input.type = "number";
+    input.min = "1";
+    input.max = "10";
+    input.step = "1";
+    input.style.cssText = "width:64px;flex:none";
+    row.append(label, input, element("span", "bpi-switch-text", "条"));
+    const sync = () => {
+      toggle.checked = prefetchState.enabled;
+      input.value = String(prefetchState.count);
+      input.disabled = !prefetchState.enabled;
+    };
+    toggle.addEventListener("change", () => {
+      prefetchState.enabled = toggle.checked;
+      for (const control of prefetchState.controls) control.sync();
+    });
+    input.addEventListener("input", () => {
+      // 只记不归一：正在打「1」的时候改成「1」会把光标顶走，越界留到保存时夹
+      prefetchState.count = Number(input.value) || prefetchState.count;
+      for (const control of prefetchState.controls) {
+        if (control.input !== input) control.sync();
+      }
+    });
+    prefetchState.controls.push({ input, sync });
+    sync();
+    return row;
+  };
+  const buildWhitelistBlock = () => {
+    const block = element("div");
+    block.style.cssText = "display:flex;flex-direction:column;gap:8px";
+    const row = element("div", "bpi-switch-line");
+    const label = element("label", "bpi-switch-row bpi-switch-accent");
+    const toggle = element("input", "bpi-switch");
+    toggle.type = "checkbox";
+    const track = element("span", "bpi-switch-track");
+    track.appendChild(element("span", "bpi-switch-thumb"));
+    label.append(toggle, track, element("span", "bpi-switch-text", "只用白名单分类"));
+    row.appendChild(label);
+
+    // 分类用胶囊摆出来：点一下选中（描边），选中之后「删除」才可用
+    const wrap = element("div");
+    wrap.style.cssText = "display:flex;flex-direction:column;gap:6px";
+    const chips = element("div", "bpi-category-chips");
+    // 输入行常驻，不再藏一个「添加」开关：回车或「确定」就加进去
+    const selected = new Set();
+    const adder = element("div", "bpi-model-line");
+    const adderInput = element("input");
+    adderInput.style.cssText = "width:148px;flex:none";
+    setPlaceholder(adderInput, "分类名，回车添加");
+    const adderConfirm = button("确定", () => commitAdd(), "bpi-mini bpi-primary");
+    const removeButton = button("删除", () => removeSelected(), "bpi-mini bpi-danger");
+    // 红底白字直接写内联：设置面板里 ComfyUI 自己的按钮样式会盖住我们这套类
+    removeButton.style.cssText = "background-color:var(--bpi-danger-bg);border-color:var(--bpi-danger-border);color:#fff";
+    // 「默认」= 填入一组现成的分类。走浏览器原生 confirm，和删个人词条那个是同一套：
+    // 浏览器里是页面弹窗，Desktop 里是系统对话框
+    const resetButton = button("默认", () => {
+      if (!window.confirm("用默认分类替换当前清单？现有的会被覆盖。")) return;
+      selected.clear();
+      updateWhitelist((names) => names.splice(0, names.length, ...DEFAULT_CATEGORIES));
+    }, "bpi-mini");
+    adder.append(adderInput, adderConfirm, removeButton, resetButton);
+    const note = element("div", "bpi-config-note");
+
+    const renderChips = () => {
+      // 被另一个折叠块删掉的项，别还当它是选中状态
+      for (const name of [...selected]) if (!whitelistState.names.includes(name)) selected.delete(name);
+      chips.replaceChildren();
+      if (!whitelistState.names.length) {
+        chips.appendChild(element("span", "bpi-config-note", "还没有分类，在下面的输入框里加一个"));
+      }
+      for (const name of whitelistState.names) {
+        const chip = element("span", `bpi-category-chip${selected.has(name) ? " bpi-category-chip-on" : ""}`, name);
+        chip.addEventListener("click", () => {
+          if (selected.has(name)) selected.delete(name);
+          else selected.add(name);
+          renderChips();
+        });
+        chips.appendChild(chip);
+      }
+      removeButton.disabled = selected.size === 0;
+    };
+
+    const sync = () => {
+      toggle.checked = whitelistState.enabled;
+      wrap.style.display = whitelistState.enabled ? "flex" : "none";
+      renderChips();
+      setText(note, whitelistState.enabled
+        ? "点胶囊选中，选中后才能删除；输入框可以一次粘多个，用逗号分隔。"
+        : "关着：从词库现有分类里挑，AI 找不到合适的可以新建。");
+    };
+
+    const commitAdd = () => {
+      const pieces = String(adderInput.value ?? "").split(/[\n,，、;；]+/)
+        .map((piece) => piece.trim())
+        .filter((piece) => piece && !whitelistState.names.includes(piece));
+      if (!pieces.length) {
+        adderInput.value = "";
+        return;
+      }
+      adderInput.value = "";
+      updateWhitelist((names) => names.push(...pieces));
+      adderInput.focus();
+    };
+
+    const removeSelected = () => {
+      if (!selected.size) return;
+      const doomed = [...selected];
+      selected.clear();
+      updateWhitelist((names) => {
+        for (const name of doomed) {
+          const at = names.indexOf(name);
+          if (at !== -1) names.splice(at, 1);
+        }
+      });
+    };
+
+    adderInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        commitAdd();
+      }
+    });
+    toggle.addEventListener("change", () => {
+      whitelistState.enabled = toggle.checked;
+      for (const control of whitelistState.controls) control.sync();
+    });
+    whitelistState.controls.push({ sync });
+    wrap.append(chips, adder);
+    block.append(row, note, wrap);
+    sync();
+    return block;
+  };
+
+  // 「词库优化规则」只管词库页那个「提示词优化」，比另外四条长得多，所以单收一层
+  // 折叠（默认收起）：以后想限制分类数量、改分类叫法、改输出格式都改这里。
+  // 不挂孤儿标记 —— 它的默认值就够用，标个 * 反而让人以为配错了。
+  const addCategoryRule = (list, ruleFold, prefix) => {
+    const fold = element("details", "bpi-fold");
+    const body = element("div", "bpi-fold-body");
+
+    // 温度：单独给分类请求定一个温度。设置面板里不做浮层，全用原生控件
+    const defaultTemperature = config[`${prefix}_temperature`];
+    const savedTemperature = config[`${prefix}_category_temperature`];
+    const tempRow = element("div", "bpi-switch-line");
+    const tempLabel = element("label", "bpi-switch-row bpi-switch-accent");
+    const tempToggle = element("input", "bpi-switch");
+    tempToggle.type = "checkbox";
+    tempToggle.checked = savedTemperature !== null && savedTemperature !== undefined;
+    const tempTrack = element("span", "bpi-switch-track");
+    tempTrack.appendChild(element("span", "bpi-switch-thumb"));
+    tempLabel.append(tempToggle, tempTrack, element("span", "bpi-switch-text", "单独设置温度"));
+    const tempInput = element("input", "bpi-mode");
+    tempInput.type = "number";
+    tempInput.min = "0";
+    tempInput.max = "2";
+    tempInput.step = "0.05";
+    tempInput.style.cssText = "width:76px;flex:none";
+    tempInput.value = String(savedTemperature ?? defaultTemperature);
+    const tempNote = element("div", "bpi-config-note");
+    tempRow.append(tempLabel, tempInput);
+    const syncTemperature = () => {
+      tempInput.hidden = !tempToggle.checked;
+      setText(tempNote, tempToggle.checked
+        ? "只对「提示词优化」生效，范围 0 到 2"
+        : `使用助手默认温度（${defaultTemperature}）`);
+    };
+    tempToggle.addEventListener("change", syncTemperature);
+    syncTemperature();
+
+    const textarea = element("textarea");
+    textarea.value = config[`${prefix}_category_rule`];
+    // 保存时从这里读：勾了才带上温度，没勾就是 null（跟随助手默认）
+    textarea.temperatureToggle = tempToggle;
+    textarea.temperatureInput = tempInput;
+    textarea.defaultTemperature = defaultTemperature;
+    const prefetchRow = buildPrefetchRow();
+    const prefetchNote = element("div", "bpi-config-note", "开着时会在后台先把后面几条问好，翻到那里不用等；关掉就是一条一条等。");
+    // 白名单排在最前：先定能选哪些分类，再谈预取、温度与提示词
+    body.append(buildWhitelistBlock(), prefetchRow, prefetchNote, tempRow, tempNote, textarea);
+    // 给不熟这套流程的人看的：说清 AI 到底收到了什么，免得以为关掉白名单就没有清单
+    const usageNote = element("div", "bpi-config-note");
+    usageNote.style.whiteSpace = "pre-line";
+    setText(usageNote, [
+      "发给 AI 的是上面这段规则，再加上这条词条的英文、中文名和一份分类清单。",
+      "白名单关着：清单取词库现有分类，AI 只当参考，找不到合适的可以新建。",
+      "白名单打开：清单只用你列的那几个，还会额外要求 AI 不许新建分类。",
+      "你在规则里手写的约束始终生效；AI 给出清单外的分类时弹窗会标红，存不存由你定。",
+    ].join("\n"));
+    body.appendChild(usageNote);
+    fold.append(element("summary", "", "词库优化规则"), body);
+    ruleFold.grid.appendChild(fold);
+    list.push(fold);
+    return textarea;
+  };
 
   const rules = {
     openai_compatible: {
@@ -1405,12 +2182,14 @@ async function buildAssistantForm(host, loading) {
       translateOptimize: addRule(openaiOnly, "Translate & Optimize", config.openai_translate_optimize_rule, openaiRulesFold.grid),
       optimization: addRule(openaiOnly, "Optimize Rule", config.openai_optimization_rule, openaiRulesFold.grid),
       natural: addRule(openaiOnly, "Natural Language", config.openai_natural_rule, openaiRulesFold.grid),
+      category: addCategoryRule(openaiOnly, openaiRulesFold, "openai"),
     },
     ollama: {
       translation: addRule(ollamaOnly, "Translation Rule", config.ollama_translation_rule, ollamaRulesFold.grid),
       translateOptimize: addRule(ollamaOnly, "Translate & Optimize", config.ollama_translate_optimize_rule, ollamaRulesFold.grid),
       optimization: addRule(ollamaOnly, "Optimize Rule", config.ollama_optimization_rule, ollamaRulesFold.grid),
       natural: addRule(ollamaOnly, "Natural Language", config.ollama_natural_rule, ollamaRulesFold.grid),
+      category: addCategoryRule(ollamaOnly, ollamaRulesFold, "ollama"),
     },
   };
   // —— AI 规则预设：标题行右侧一排（下拉 + 另存为 + 删除），一套规则一个文件 ——
@@ -1420,14 +2199,26 @@ async function buildAssistantForm(host, loading) {
     ["translate_optimize", "translateOptimize"],
     ["optimization", "optimization"],
     ["natural", "natural"],
+    ["category", "category"],
   ];
   const readRuleSet = (ruleSet) => Object.fromEntries(
     RULE_FIELDS.map(([wire, key]) => [wire, String(ruleSet[key].value ?? "")]),
   );
   const writeRuleSet = (ruleSet, payload) => {
     for (const [wire, key] of RULE_FIELDS) {
-      if (typeof payload?.[wire] === "string") ruleSet[key].value = payload[wire];
+      const next = payload?.[wire];
+      if (typeof next !== "string") continue;
+      // 旧预设文件里没有「词库优化规则」：空值不覆盖，保住用户当前写的那条
+      if (!next && wire === "category") continue;
+      ruleSet[key].value = next;
     }
+  };
+  // 没勾开关就是 null：后端按 null 处理成「跟随助手默认温度」
+  const readCategoryTemperature = (textarea) => {
+    if (!textarea.temperatureToggle.checked) return null;
+    const value = String(textarea.temperatureInput.value ?? "").trim();
+    // 勾了却把输入框清空：按助手默认温度存，别把开关悄悄关掉
+    return value === "" ? textarea.defaultTemperature : value;
   };
   const rulePresetApi = async (url, options) => {
     const response = await bpiFetch(url, options);
@@ -1534,6 +2325,7 @@ async function buildAssistantForm(host, loading) {
       ruleSet.translateOptimize.value = config[`default_${prefix}_translate_optimize_rule`];
       ruleSet.optimization.value = config[`default_${prefix}_optimization_rule`];
       ruleSet.natural.value = config[`default_${prefix}_natural_rule`];
+      ruleSet.category.value = config[`default_${prefix}_category_rule`];
       markOrphans();
       setText(error, "编辑器已恢复内置默认，记得点下面的保存");
       error.dataset.kind = "ok";
@@ -1548,14 +2340,17 @@ async function buildAssistantForm(host, loading) {
         translate_optimize: config[`default_${prefix}_translate_optimize_rule`],
         optimization: config[`default_${prefix}_optimization_rule`],
         natural: config[`default_${prefix}_natural_rule`],
+        category: config[`default_${prefix}_category_rule`],
       };
       const known = [defaults, ...presets.map((preset) => preset.rules)];
       let orphanCount = 0;
       for (const [wire, key] of RULE_FIELDS) {
+        const badge = ruleSet[key].orphanBadge;
+        // 没挂标记的规则（词库优化规则）不参与这轮比对，免得状态栏一直报「不属于预设」
+        if (!badge) continue;
         const current = normalizeRule(ruleSet[key].value);
         const found = known.some((set) => normalizeRule(set?.[wire]) === current);
-        const badge = ruleSet[key].orphanBadge;
-        if (badge) badge.classList.toggle("bpi-rule-orphan-on", !found);
+        badge.classList.toggle("bpi-rule-orphan-on", !found);
         if (!found) orphanCount += 1;
       }
       return orphanCount;
@@ -1650,10 +2445,19 @@ async function buildAssistantForm(host, loading) {
     openai_translate_optimize_rule: rules.openai_compatible.translateOptimize.value,
     openai_optimization_rule: rules.openai_compatible.optimization.value,
     openai_natural_rule: rules.openai_compatible.natural.value,
+    openai_category_rule: rules.openai_compatible.category.value,
+    openai_category_temperature: readCategoryTemperature(rules.openai_compatible.category),
     ollama_translation_rule: rules.ollama.translation.value,
     ollama_translate_optimize_rule: rules.ollama.translateOptimize.value,
     ollama_optimization_rule: rules.ollama.optimization.value,
     ollama_natural_rule: rules.ollama.natural.value,
+    ollama_category_rule: rules.ollama.category.value,
+    ollama_category_temperature: readCategoryTemperature(rules.ollama.category),
+    // 白名单是全局的，不带后端前缀
+    category_whitelist_enabled: whitelistState.enabled,
+    category_whitelist: [...whitelistState.names],
+    category_prefetch_enabled: prefetchState.enabled,
+    category_prefetch_count: clampPrefetch(prefetchState.count),
   });
 }
 
@@ -1993,10 +2797,9 @@ function buildTagsSection() {
   });
   left.append(
     button("New Tag", () => openTagDialog({}, refresh), "bpi-primary"),
-    button("Confirm selected", () => {
-      const rows = managerRows().filter((row) => row.kind === "machine" && manager.selected.has(`machine:${row.key}`));
-      confirmMachineRows(rows);
-    }),
+    // 「确认已选」处理的是待入库的机器翻译，那些行自己有「Confirm」小按钮，
+    // 这个批量入口没人用，位置让给「提示词优化」
+    button("提示词优化", () => startCategoryOptimize()),
     button("Bulk Category/Models", async () => {
       const rows = managerRows().filter((row) => row.kind === "personal" && manager.selected.has(`personal:${row.key}`));
       if (!rows.length) { setStatus("Bulk edit applies only to checked personal entries", "error"); return; }
@@ -2029,8 +2832,15 @@ function buildTagsSection() {
     renderRows();
     scheduleLargeSearch(refs.search.value.trim());
   });
-  refs.source.addEventListener("change", renderRows);
-  refs.category.addEventListener("change", renderRows);
+  // 用户选了才写回状态：state 是唯一真相源，下拉重建不会把选择弄丢
+  refs.source.addEventListener("change", () => {
+    manager.sourceFilter = refs.source.value || "all";
+    renderRows();
+  });
+  refs.category.addEventListener("change", () => {
+    manager.categoryFilter = refs.category.value || "all";
+    renderRows();
+  });
   section.append(toolbar, refs.summary, refs.rows, footer, importInput);
   return section;
 }

@@ -35,7 +35,7 @@ from .stores.assistant_store import (
     upstream_error_message,
 )
 from .stores.dictionary_store import DictionaryStore, normalize_key
-from .core.text import find_duplicates
+from .core.text import find_duplicates, match_category, parse_category_result
 from .stores.saved_prompt_store import (
     MAX_IMAGE_BYTES,
     SavedPromptStore,
@@ -133,6 +133,12 @@ def _clean_assistant_result(value):
     return fenced.group(1).strip() if fenced else text
 
 
+def _category_prompt(english, chinese, categories):
+    """把一条词条和现有分类清单拼成模型输入。分类清单是判断依据，别省。"""
+    lines = [f"英文标签：{english}", f"当前中文名：{chinese or '（尚无）'}", "现有分类清单：" + ("、".join(categories) or "（空）")]
+    return "\n".join(lines)
+
+
 def _dictionary_explain(text):
     parts = [part.strip() for part in re.split(r"[,，、\r\n]+", str(text or "")) if part.strip()]
     if not parts:
@@ -217,6 +223,9 @@ async def _call_ai_assistant(action, text, instruction, config, connection_test=
     # 问候有自己的温度，和翻译那套分开：不论用哪个后端，这里都换成问候的设置
     if action == "greeting":
         config = {**config, f"{prefix}_temperature": greeting_store.temperature()}
+    # 词库分类可以单独给温度；设置里没开（null）就沿用同后端的助手默认温度
+    if action == "categorize" and config.get(f"{prefix}_category_temperature") is not None:
+        config = {**config, f"{prefix}_temperature": config[f"{prefix}_category_temperature"]}
     if not config.get(f"{prefix}_model"):
         raise ValueError("尚未填写 AI 模型名称（“翻译并优化”“优化”以及 AI 翻译都需要）")
     rule = {
@@ -226,6 +235,9 @@ async def _call_ai_assistant(action, text, instruction, config, connection_test=
         "optimize": config[f"{prefix}_optimization_rule"],
         # 自然语言模式下的「优化」：输入可以是中文，输出是英文自然语句，不走 Anima 标点规则
         "optimize_natural": config[f"{prefix}_natural_rule"],
+        # 词库页给未分类词条补分类：规则在「设置 → 助手设置 → AI 规则 → 词库优化规则」里改，
+        # 候选分类随请求带过来
+        "categorize": config[f"{prefix}_category_rule"],
         # 问候按场景取：手动请求 / 久坐提醒 / 生成张数，各有各的那句要求
         "greeting": greeting_store.prompt_for(scene),
     }[action]
@@ -243,6 +255,11 @@ async def _call_ai_assistant(action, text, instruction, config, connection_test=
         if re.search(r"[\u3400-\u9fff]", text):
             raise ValueError("“优化”在标签模式下只接受英文；中文或混合文本请使用“翻译并优化”，或把模式切到“自然语言”")
         rule = f"{rule}\n\n本次任务：整理现有英文内容，不承担翻译。"
+    elif not connection_test and action == "categorize":
+        # 白名单开着就是硬约束：清单外的分类不许造。放在规则后面，压倒用户规则里的
+        # 「没有合适的可以新建」—— 用户开这个开关要的就是这个效果
+        if config.get("category_whitelist_enabled"):
+            rule = f"{rule}\n\n本次任务附加约束：分类只能从给出的分类清单里选一个，不要新建分类。"
     elif not connection_test and action == "greeting":
         if scene in {"time", "images"}:
             # 这两种自动提示的标题由前端固定（比如「当前在线 32 分钟」），AI 只负责正文
@@ -323,8 +340,8 @@ async def _call_configured_assistant(action, text, instruction="", connection_te
                 "并把助手设置切到 AI 翻译，或在问候里单独填一套 API"
             )
     translate_service = config["translate_service"]
-    # “翻译并优化”“优化”恒走 AI；翻译/解释在翻译服务就是某个 AI 后端时也走 AI
-    needs_ai = action in {"translate_optimize", "optimize", "optimize_natural", "greeting"} or (
+    # “翻译并优化”“优化”“补分类”恒走 AI；翻译/解释在翻译服务就是某个 AI 后端时也走 AI
+    needs_ai = action in {"translate_optimize", "optimize", "optimize_natural", "categorize", "greeting"} or (
         action in {"translate", "explain"} and translate_service in AI_SERVICES
     )
     if needs_ai:
@@ -469,6 +486,69 @@ async def run_assistant(request):
         finally:
             _assistant_slots.release()
         return web.json_response({"success": True, "data": {"text": result, "translate_service": assistant_store.config()["translate_service"]}})
+    except AssistantLimitError as error:
+        return error_response(error, 429)
+    except (ValueError, web.HTTPBadRequest) as error:
+        return error_response(error)
+    except Exception as error:
+        return error_response(error, 502)
+
+
+@protected_route("post", "/bpi/assistant/categorize")
+async def categorize_tag(request):
+    """词库页「提示词优化」：问一条词条该归到哪个分类、中文名要不要改。
+
+    单独开一个接口而不是复用 assistant/run：那个接口的契约是恒返回纯文本，
+    往里面塞结构化结果会牵着所有调用方一起改。
+    """
+    try:
+        payload = await _read_json(request, _MAX_ASSISTANT_JSON_BYTES)
+        if not isinstance(payload, dict):
+            raise ValueError("请求格式不正确")
+        english = str(payload.get("english", "")).strip()
+        chinese = str(payload.get("chinese", "")).strip()
+        if not english:
+            raise ValueError("英文标签为空")
+        if len(english) > 500 or len(chinese) > 500:
+            raise ValueError("词条内容过长")
+        raw_categories = payload.get("categories") or []
+        if not isinstance(raw_categories, list):
+            raise ValueError("分类清单必须是数组")
+        categories = []
+        for item in raw_categories[:200]:
+            name = str(item or "").strip()
+            if name and name not in categories:
+                categories.append(name)
+        # 白名单以配置为准：前端可能刚改完还没保存，以前端传来的为准会被绕过
+        settings = assistant_store.config()
+        whitelist = []
+        if settings.get("category_whitelist_enabled"):
+            for name in settings.get("category_whitelist") or []:
+                cleaned = str(name or "").strip()
+                if cleaned and cleaned not in whitelist:
+                    whitelist.append(cleaned)
+        # 白名单活着就只把这几类给模型；空清单等于没开，退回词库现有分类
+        if whitelist:
+            categories = whitelist
+        # 和其它 AI 动作共用「30 次 / 60 秒」计数器；撞上了前端会等窗口滑过去再试
+        _consume_assistant_rate_limit()
+        try:
+            await asyncio.wait_for(_assistant_slots.acquire(), timeout=0.25)
+        except asyncio.TimeoutError as error:
+            raise AssistantLimitError("已有多个助手任务正在运行，请稍后再试") from error
+        try:
+            text = await _call_configured_assistant("categorize", _category_prompt(english, chinese, categories))
+        finally:
+            _assistant_slots.release()
+        result = parse_category_result(text, categories)
+        if whitelist:
+            # 模型没听话、给了清单外的分类时不拦（留给人决定），但要把原值和判定带回去
+            matched = match_category(result["category"], whitelist)
+            result["raw_category"] = result["category"]
+            result["whitelisted"] = bool(matched)
+            if matched:
+                result["category"] = matched
+        return web.json_response({"success": True, "data": result})
     except AssistantLimitError as error:
         return error_response(error, 429)
     except (ValueError, web.HTTPBadRequest) as error:

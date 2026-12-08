@@ -171,3 +171,78 @@ def dedupe_prompt(text):
 def format_duplicates(report):
     """重复项预览：一行一个「词条 ×次数」，没有重复时给空串。"""
     return "\n".join(f"{item['term']} ×{item['count']}" for item in report["terms"])
+
+
+# 词库页「提示词优化」：模型按约定回两行「分类: …」「中文名: …」，这里负责把
+# 两行拆出来。模型偶尔不听话（包代码块、给分类套引号、只回一行），都在这兜住。
+_FENCE = re.compile(r"^```[a-zA-Z]*\s*([\s\S]*?)\s*```$")
+_CATEGORY_LINE = re.compile(r"^\s*[-*]?\s*(?:分类|category)\s*[:：]\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
+_CATEGORY_CHINESE_LINE = re.compile(
+    r"^\s*[-*]?\s*(?:中文名|中文|chinese(?:\s*name)?)\s*[:：]\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE
+)
+_FIELD_TRIM = "\"'“”‘’`。.，,；;、"
+# 「未分类」「自定义」都不是结论：模型这么回等于没判断，交给用户手动处理
+_EMPTY_CATEGORIES = frozenset({"", "未分类", "Uncategorized", "uncategorized", "自定义"})
+
+
+def _clean_category_field(value, limit):
+    return str(value or "").strip().strip(_FIELD_TRIM)[:limit].strip()
+
+
+def parse_category_result(value, categories=()):
+    """把模型返回的两行文本解析成 {category, chinese}。
+
+    只回一行时，能对上现有分类、或者是 8 个字以内的短词，就当分类用；对不上就抛错，
+    把原样返回带出去给人看，别硬猜一个分类写进词库。
+    """
+    text = str(value or "").strip()
+    fenced = _FENCE.fullmatch(text)
+    if fenced:
+        text = fenced.group(1).strip()
+    category_match = _CATEGORY_LINE.search(text)
+    chinese_match = _CATEGORY_CHINESE_LINE.search(text)
+    category = _clean_category_field(category_match.group(1), 20) if category_match else ""
+    chinese = _clean_category_field(chinese_match.group(1), 30) if chinese_match else ""
+    if not category:
+        first_line = _clean_category_field(text.splitlines()[0] if text else "", 20)
+        if first_line and (first_line in categories or len(first_line) <= 8):
+            category = first_line
+    if category in _EMPTY_CATEGORIES:
+        raise ValueError(f"模型没有给出有效分类，返回内容：{text[:200]}")
+    return {"category": category, "chinese": chinese}
+
+
+# 分类名里的括号多是补充说明（「背景与环境（Background）」），比对时先摘掉
+_PAREN_NOTE = re.compile(r"[（(][^）)]*[）)]")
+
+
+def normalize_category_name(value):
+    """分类名归一：摘掉括号说明、去掉空白、统一大小写。只为比对，不写回词库。"""
+    text = _PAREN_NOTE.sub("", str(value or ""))
+    return re.sub(r"\s+", "", text).casefold()
+
+
+def match_category(value, whitelist):
+    """把 AI 给的分类对上白名单里的写法；对不上返回空串。
+
+    允许写法差异：一方是另一方的子串就算同一类（「背景」→「背景与环境」），取匹配到
+    的最长那一项；精确同名优先，所以「人物」和「人物数量」都在清单里时不会串。
+    单字不参与这种模糊匹配 —— 「光」能匹配太多东西。
+    """
+    target = normalize_category_name(value)
+    if not target:
+        return ""
+    best = ""
+    best_length = 0
+    for name in whitelist or ():
+        candidate = normalize_category_name(name)
+        if not candidate:
+            continue
+        if candidate == target:
+            return name
+        if len(candidate) < 2 or len(target) < 2:
+            continue
+        if (candidate in target or target in candidate) and len(candidate) > best_length:
+            best = name
+            best_length = len(candidate)
+    return best

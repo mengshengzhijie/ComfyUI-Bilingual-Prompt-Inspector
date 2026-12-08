@@ -370,7 +370,6 @@ const ZH = {
   "Built-in pack enabled": "已启用内置词包",
   "All Packs": "全部词包",
   "Clear session machine translations": "清除本会话的机器翻译",
-  "Confirm selected": "确认已选",
   "Cannot disable": "不可停用",
   "Search by name or content": "按名称或内容搜索",
   "Load to Node": "载入到节点",

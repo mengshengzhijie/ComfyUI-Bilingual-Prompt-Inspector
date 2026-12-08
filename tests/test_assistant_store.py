@@ -6,6 +6,7 @@ from pathlib import Path
 
 from stores.assistant_store import (
     AssistantStore,
+    DEFAULT_CATEGORY_RULE,
     DEFAULT_NATURAL_RULE,
     DEFAULT_OPTIMIZATION_RULE,
     DEFAULT_TRANSLATE_OPTIMIZE_RULE,
@@ -361,6 +362,76 @@ class AssistantStoreTests(unittest.TestCase):
             public = store.public_config()
             self.assertEqual(public["default_openai_natural_rule"], DEFAULT_NATURAL_RULE)
             self.assertEqual(public["default_ollama_natural_rule"], DEFAULT_NATURAL_RULE)
+
+    def test_category_rule_and_temperature_are_per_backend(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = AssistantStore(config_dir=root, install_id_path=Path(root) / "install")
+            # 没配过就是 None：表示跟随同后端的助手默认温度
+            self.assertIsNone(store.config()["openai_category_temperature"])
+            store.update({"openai_category_rule": "只准分三类", "openai_category_temperature": 0.8})
+            config = store.config()
+            self.assertEqual(config["openai_category_rule"], "只准分三类")
+            self.assertEqual(config["openai_category_temperature"], 0.8)
+            # 另一套不受影响，也还是跟随默认
+            self.assertEqual(config["ollama_category_rule"], DEFAULT_CATEGORY_RULE)
+            self.assertIsNone(config["ollama_category_temperature"])
+            public = store.public_config()
+            self.assertEqual(public["default_openai_category_rule"], DEFAULT_CATEGORY_RULE)
+            # 关掉开关 = 传 null，写回后仍是 None
+            store.update({"openai_category_temperature": None})
+            self.assertIsNone(store.config()["openai_category_temperature"])
+
+    def test_category_temperature_rejects_invalid_values(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = AssistantStore(config_dir=root, install_id_path=Path(root) / "install")
+            with self.assertRaises(ValueError):
+                store.update({"openai_category_temperature": 2.5})
+            with self.assertRaises(ValueError):
+                store.update({"openai_category_temperature": "暖一点"})
+
+    def test_category_whitelist_is_global_and_cleaned(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = AssistantStore(config_dir=root, install_id_path=Path(root) / "install")
+            self.assertFalse(store.config()["category_whitelist_enabled"])
+            self.assertEqual(store.config()["category_whitelist"], [])
+            # 字符串形式也收：前后空白、重复项、中英文分隔符都要清掉
+            store.update({
+                "category_whitelist_enabled": True,
+                "category_whitelist": " 场景, 人物，人物\n背景与环境;",
+            })
+            config = store.config()
+            self.assertTrue(config["category_whitelist_enabled"])
+            self.assertEqual(config["category_whitelist"], ["场景", "人物", "背景与环境"])
+            # 全局一份：没有 openai_ / ollama_ 前缀，切后端不会各存一份
+            self.assertNotIn("openai_category_whitelist", config)
+            self.assertNotIn("ollama_category_whitelist", config)
+
+    def test_category_whitelist_rejects_bad_input(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = AssistantStore(config_dir=root, install_id_path=Path(root) / "install")
+            with self.assertRaises(ValueError):
+                store.update({"category_whitelist": {"场景": True}})
+            with self.assertRaises(ValueError):
+                store.update({"category_whitelist": ["这个分类名字实在是太长太长太长了超过限制了"]})
+            with self.assertRaises(ValueError):
+                store.update({"category_whitelist": [f"分类{index}" for index in range(51)]})
+
+    def test_category_prefetch_defaults_and_clamping(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = AssistantStore(config_dir=root, install_id_path=Path(root) / "install")
+            config = store.config()
+            self.assertTrue(config["category_prefetch_enabled"])
+            self.assertEqual(config["category_prefetch_count"], 3)
+            store.update({"category_prefetch_enabled": False, "category_prefetch_count": 7})
+            config = store.config()
+            self.assertFalse(config["category_prefetch_enabled"])
+            self.assertEqual(config["category_prefetch_count"], 7)
+            with self.assertRaises(ValueError):
+                store.update({"category_prefetch_count": 0})
+            with self.assertRaises(ValueError):
+                store.update({"category_prefetch_count": 11})
+            with self.assertRaises(ValueError):
+                store.update({"category_prefetch_count": "三条"})
 
     def test_legacy_default_rules_are_upgraded(self):
         with tempfile.TemporaryDirectory() as root:
