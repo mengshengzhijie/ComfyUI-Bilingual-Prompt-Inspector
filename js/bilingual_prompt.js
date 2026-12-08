@@ -73,7 +73,11 @@ const EXTENSION_VERSION = "v2.2.5";
 const PROJECT_URL = "https://github.com/mengshengzhijie/ComfyUI-Bilingual-Prompt-Inspector";
 // 「适应高度」打开后面板能长到的上限。ComfyUI 按 min/max 分配空间，max 必须明显高于 min，
 // 否则手动拉大节点多出来的高度全变成空白（distributeSpace 只会在 min..max 之间给）。
-const EXPANDED_WIDGET_MAX_HEIGHT = 1600;
+// 节点自动扩展封顶 2400，这里给足余量，别让面板先于节点撞到天花板。
+const EXPANDED_WIDGET_MAX_HEIGHT = 4000;
+// 原生 text 控件固定占的行高（约三行）：实际元素高 = 80 + 4 - 2*10 = 64px。
+// 想让它显示两行还是三行，改这一个数即可。
+const TEXT_WIDGET_HEIGHT = 80;
 const IMPORT_POLICIES = [
   { value: "changed", label: "Import: on content change" },
   { value: "always", label: "Import: every run" },
@@ -324,7 +328,7 @@ function createPanel(node, textWidget) {
   };
   const {
     applyEnglishEditorHeight, autoFitGreenArea, finishManualResize, growNodeForFill,
-    hasNodeSize, measureCollapsedWidgetHeight, measureNaturalEnglishHeight, requestNodeResize,
+    hasNodeSize, measureCollapsedWidgetHeight, requestNodeResize,
     resizeCornerHit, resolveDeepestWidget, setFillHeight, startManualResize,
   } = createNodeSize({
     store,
@@ -3067,8 +3071,12 @@ ${head}${rest}`, "error", {
       return state.collapsedWidgetHeight;
     },
     getMaxHeight() {
-      // 适应高度模式把上限抬高：两者相等时 ComfyUI 只按下限给，拉大节点多出来的空间全变空白
-      return state.fillHeight ? EXPANDED_WIDGET_MAX_HEIGHT : state.collapsedWidgetHeight;
+      // 适应高度：上限锁在「内容完整铺开所需高度」，跟未开启时锁 collapsedWidgetHeight
+      // 是同一套思路 —— 面板高度固定，把节点拉高只会在底部留白，右侧滚动条和插件信息
+      // 的位置都不变。给到 EXPANDED_WIDGET_MAX_HEIGHT 会让面板跟着节点一起长，把插件
+      // 信息从滚动区里顶出来、滚动条也消失。
+      if (!state.fillHeight) return state.collapsedWidgetHeight;
+      return Math.max(state.collapsedWidgetHeight, state.fillWidgetHeight || EXPANDED_WIDGET_MAX_HEIGHT);
     },
     refreshAfterConfigure() {
       // Workflow files keep the hidden-tag list in node.properties; make sure
@@ -3206,6 +3214,11 @@ app.registerExtension({
       // 叫「实际输入」而不是「实际输出」：这里显示的是编辑用的完整文本，
       // 隐藏的标签仍然在里面，真正剔除后的输出由 effective_text 送出去。
       textWidget.label = "英文提示词（实际输入）";
+      // 原生 text 保留显示，但高度要钉死：ComfyUI 默认把它当可增长控件，
+      // 拉大节点时 textarea 越涨越高，面板反而被压回下限，英文区只能内部滚动。
+      // computeSize 比 computeLayoutSize 优先，返回固定高度即把它变成固定行，
+      // 节点多出来的高度全部留给面板（DOM widget 是唯一可增长的那一行）。
+      textWidget.computeSize = (width) => [width, TEXT_WIDGET_HEIGHT];
       // effective_text / use_effective 是 Python 侧声明的输出管道 widget（隐藏标签
       // 剔除后的文本从这里走），不应出现在节点上，三种手段一起压扁隐藏。
       for (const name of ["effective_text", "use_effective"]) {

@@ -11,9 +11,7 @@ import { panelSyncHub } from "./panel_sync.js";
 
 // 「适应高度」关掉时面板的高度上限，state 初始化要用，主文件也读它
 export const COLLAPSED_WIDGET_FALLBACK_HEIGHT = 390;
-// 节点尺寸的下限与「适应高度」打开时至少撑高的量：节点尺寸模块与主文件都要用，
-// 放在这里导出，避免两个模块互相 import 造成循环依赖
-export const FILL_HEIGHT_MIN_GROWTH = 200;
+// 节点尺寸的下限：节点尺寸模块与主文件都要用，放这里导出避免循环依赖。
 export const COLLAPSED_NODE_MIN_HEIGHT = 360;
 
 export function createStore({ node, textWidget }) {
