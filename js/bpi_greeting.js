@@ -533,6 +533,11 @@ export async function setGreetingRule(rule, enabled) {
   await saveGreetingConfig({ [rule]: { enabled } });
 }
 
+// 省 token 模式：改用紧凑版文案。后端同时会把统一人格底色关掉（两者互斥）
+export async function setSaveTokens(enabled) {
+  await saveGreetingConfig({ save_tokens: Boolean(enabled) });
+}
+
 export function maybeShowWelcome() {
   if (welcomeShown || !welcomeEnabled()) return;
   welcomeShown = true;
@@ -547,8 +552,10 @@ export function maybeShowWelcome() {
         }
         throw new Error("empty");
       } catch {
-        // AI 不可用（没配、超时）：退回内置的固定文案，至少能打声招呼
-        const item = config.welcome?.[slot];
+        // AI 不可用（没配、超时）：退回固定文案，至少能打声招呼。
+        // welcome_slots 是「用户改过的 + 回退默认」之后的实际值；老后端没有这个字段，
+        // 就退回 welcome（纯默认），不至于打不出招呼。
+        const item = config.welcome_slots?.[slot] ?? config.welcome?.[slot];
         if (item?.title) showGreeting({ title: item.title, body: item.body ?? "" });
       }
     })
@@ -822,12 +829,8 @@ export function startGreeting({ title = "提醒" } = {}) {
   dom.notif.addEventListener("mouseenter", pauseHold);
   dom.notif.addEventListener("mouseleave", resumeHold);
 
-  dom.closeBtn.addEventListener("click", (event) => {
-    event.stopPropagation();
-    dismiss();
-  });
-  // 点卡片正文也能收起（方便测试）
-  dom.notif.addEventListener("click", dismiss);
+  // 只有右上角的 × 能关。点正文不该收 —— 用户可能正在读，或者想选中一句话。
+  dom.closeBtn.addEventListener("click", dismiss);
 
   // AI 返回后才知道标题，这里只换标题文字，三个跳动点保留
   const setTitle = (text) => {
@@ -916,96 +919,33 @@ async function saveGreetingConfig(payload) {
   return result.data ?? {};
 }
 
-// 内联在设置面板里展开：弹窗会被 ComfyUI 的设置面板压住，点不动输入框
-export function createGreetingSettingsPanel() {
-  const wrap = element("div", "bpi-greet-settings");
-  wrap.style.gridColumn = "1 / -1";
-  wrap.hidden = true;
 
-  const hint = element("div", "bpi-config-note", "希望 AI 怎么跟我说（这段作为系统提示词；返回的第一行当标题）：");
-  const area = element("textarea", "bpi-greet-prompt");
-  area.rows = 6;
-  // 随机提醒：每分钟一次机会，概率用「几分之一」表示
-  const randomLine = element("div", "bpi-switch-line");
-  const randomRow = element("label", "bpi-switch-row bpi-switch-accent");
-  const randomToggle = element("input", "bpi-switch");
-  randomToggle.type = "checkbox";
-  const randomTrack = element("span", "bpi-switch-track");
-  randomTrack.appendChild(element("span", "bpi-switch-thumb"));
-  randomRow.append(randomToggle, randomTrack, element("span", "bpi-switch-text", "随机提醒"));
-  const randomChanceInput = element("input");
-  randomChanceInput.type = "number";
-  randomChanceInput.min = "2";
-  randomChanceInput.max = "1440";
-  randomChanceInput.step = "1";
-  randomChanceInput.style.maxWidth = "72px";
-  randomLine.append(
-    randomRow,
-    element("span", "bpi-switch-text", "每分钟 1/"),
-    randomChanceInput,
-    element("span", "bpi-switch-text", "的概率说一句（用上面这段文案）"),
-  );
-  const randomHelp = element("span", "bpi-help", "?");
-  randomHelp.appendChild(element("span", "bpi-help-pop",
-    "每分钟掷一次骰子，填 10 就是 1/10 的概率；填 5 更常出现，填 60 大约一小时一次。用的是上面这段通用文案，提示词文件：data/greeting_defaults.json（prompt 段）。"));
-  randomLine.appendChild(randomHelp);
-
-  const actions = element("div", "bpi-modal-actions");
-  const status = element("span", "bpi-config-note");
-  const resetButton = button("恢复默认", async () => {
-    try {
-      const config = await fetchGreetingConfig();
-      area.value = config.default_prompt ?? "";
-      status.textContent = "";
-    } catch (failure) {
-      status.textContent = failure.message;
-    }
-  });
-  const saveButton = button("保存", async () => {
-    saveButton.disabled = true;
-    try {
-      await saveGreetingConfig({
-        prompt: area.value,
-        random_rule: {
-          enabled: randomToggle.checked,
-          chance: Number(randomChanceInput.value) || 10,
-        },
-      });
-      restartGreetingAutoTimer();
-      status.textContent = "已保存";
-    } catch (failure) {
-      status.textContent = failure.message;
-    } finally {
-      saveButton.disabled = false;
-    }
-  }, "bpi-primary");
-  actions.append(resetButton, saveButton, status);
-  wrap.append(hint, area, randomLine, actions);
-
-  fetchGreetingConfig()
-    .then((config) => {
-      area.value = config.prompt ?? "";
-      area.placeholder = config.default_prompt ?? "";
-      randomToggle.checked = config.random_rule?.enabled === true;
-      randomChanceInput.value = String(config.random_rule?.chance ?? 10);
-    })
-    .catch((failure) => {
-      status.textContent = failure.message;
-    });
-  return wrap;
+// 3 点这种写法模型会猜成下午，必须带上时段词。划分和 welcomeSlot() 共用一套，
+// 免得 AI 可用时和内置文案兜底时对不上。
+function dayPeriod(hour) {
+  return {
+    morning: "早上",
+    noon: "中午",
+    afternoon: "下午",
+    evening: "晚上",
+    night: "深夜",
+  }[welcomeSlot(hour)];
 }
 
 export async function generateGreeting(scene = "") {
+  const hour = new Date().getHours();
   const info = scene === "time"
     ? `本次已连续使用 ${sessionMinutes()} 分钟`
     : scene === "images"
       ? `今天已经累计生成 ${readStats().images} 张图`
       : scene === "welcome"
-        ? `现在是 ${new Date().getHours()} 点`
+        ? `现在是 ${hour} 点（${dayPeriod(hour)}，24 小时制）`
         : "";
   const instruction = info ? `当前情况：${info}。请把这一点自然带进提醒里。` : "";
   const output = await runInspectorAssistant("greeting", "现在写一条提醒", instruction, scene);
-  const text = String(output).trim();
+  // AI 有时不听话，把标题或正文写成 **粗体**，卡片里会把四个星号原样露出来。
+  // 只剥成对的 ** ，单个星号一律不动 —— 颜文字里的星号（比如 (*^_^*)）不能碰。
+  const text = String(output).trim().replace(/\*\*([\s\S]+?)\*\*/g, "$1");
   // 运行时间 / 图片生成的标题是固定的，AI 只负责正文；其余场景连标题一起给
   const fixedTitleScenes = scene === "time" || scene === "images";
   if (fixedTitleScenes) return { title: "", body: text };
@@ -1164,6 +1104,64 @@ export function restartGreetingAutoTimer() {
     .catch(() => {});
 }
 
+// ── AI 人格底色：所有场景共用的一段语气 / 性格设定 ─────────────────────
+// 开启后由后端拼在每个场景提示词的前面，保持「先定语气、再领任务」的顺序。
+// 只该写语气、禁忌、称呼这类共性要求 ——「你是谁」「第一行当标题」这些各场景已自带，
+// 写在这里会两头打架。
+export function createGreetingPersonaPanel() {
+  const fold = element("details", "bpi-fold");
+  fold.style.gridColumn = "1 / -1";
+  const body = element("div", "bpi-fold-body");
+
+  const status = element("span", "bpi-config-note");
+  let defaultText = "";
+
+  const area = element("textarea", "bpi-greet-prompt");
+  area.rows = 5;
+  area.style.minHeight = "110px";
+  area.placeholder = "语气、禁忌、怎么称呼你 —— 不要写「你是谁」，也别写格式要求";
+
+  const note = element("span", "bpi-greet-row-note");
+  const head = element("div", "bpi-greet-row-head");
+  head.append(
+    element("span", "bpi-switch-text", "所有场景共用的语气与性格，接在各自的任务前面"),
+    note,
+    button("默认", () => {
+      note.textContent = "";
+      area.value = defaultText;
+      note.textContent = "已填入默认文案，记得保存";
+    }, "bpi-mini"),
+  );
+
+  const actions = element("div", "bpi-modal-actions");
+  const saveButton = button("保存", async () => {
+    saveButton.disabled = true;
+    try {
+      await saveGreetingConfig({ persona: { prompt: area.value.trim() } });
+      note.textContent = "";
+      status.textContent = "已保存";
+    } catch (failure) {
+      status.textContent = failure.message;
+    } finally {
+      saveButton.disabled = false;
+    }
+  }, "bpi-primary");
+  actions.append(saveButton, status);
+
+  body.append(head, area, actions);
+  fold.append(element("summary", "", "AI 人格底色"), body);
+
+  fetchGreetingConfig()
+    .then((config) => {
+      defaultText = config.default_persona_prompt ?? "";
+      area.value = config.persona?.prompt || defaultText;
+    })
+    .catch((failure) => {
+      status.textContent = failure.message;
+    });
+  return fold;
+}
+
 // 问候自己的 AI（可选）：不打开「使用助手设置里的 AI」时才用这套
 export function createGreetingAiPanel() {
   const fold = element("details", "bpi-fold");
@@ -1320,12 +1318,26 @@ export function createGreetingAutoPanel() {
     return input;
   };
 
-  const makePrompt = (placeholder) => {
+  const makePrompt = (placeholder, rows = 3) => {
     const area = element("textarea", "bpi-greet-prompt");
-    area.rows = 3;
+    area.rows = rows;
     area.placeholder = placeholder;
     return area;
   };
+
+  // ── 通用文案（原「设置」里的内容搬到这里，开关和概率在上、文案在下） ──
+  const randomChance = makeNumber(10, 2, 1440, 1, "72px");
+  const randomHelp = element("span", "bpi-help", "?");
+  randomHelp.appendChild(element("span", "bpi-help-pop",
+    "每分钟掷一次骰子，填 10 就是 1/10 的概率；填 5 更常出现，填 60 大约一小时一次。用的是下面这段通用文案。"));
+  const randomRow = makeSwitchRow("随机提醒　每分钟 1/", [
+    randomChance,
+    element("span", "bpi-switch-text", "的概率说一句"),
+    randomHelp,
+  ]);
+  const promptArea = makePrompt("这段是系统提示词，随机提醒和「请求」按钮都用它", 5);
+  const promptBlock = element("div", "bpi-greet-settings");
+  promptBlock.append(randomRow.row, promptArea);
 
   // ── 久坐提醒 ──
   const timeMinutes = makeNumber(30, 1, 480, 5);
@@ -1357,29 +1369,43 @@ export function createGreetingAutoPanel() {
   const imageBlock = element("div", "bpi-greet-settings");
   imageBlock.append(imageRow.row, imagePrompt);
 
-  const note = element("div", "bpi-config-note", "两个场景的提示词各写各的，互不影响；「请求」按钮用的是「设置」里那句通用文案。");
+  const note = element("div", "bpi-config-note",
+    "三个场景各写各的，互不影响：第一段是通用文案（随机提醒和「请求」按钮都用它），第二段是久坐提示，第三段是图片生成。");
   // 后端下发的默认文案，点「默认」时填回来
-  const defaults = { time: "", image: "" };
+  const defaults = { prompt: "", time: "", image: "" };
+  // 文本框平时就显示默认文案；保存时把「和默认一模一样」的值还原成空串 ——
+  // 配置里不会固化成一份默认副本，以后改 data/greeting_defaults.json 还能跟着走。
+  const keepDefault = (value, fallback) => {
+    const text = String(value ?? "").trim();
+    const base = typeof fallback === "string" ? fallback.trim() : "";
+    return text && text !== base ? text : "";
+  };
   const actions = element("div", "bpi-modal-actions");
   const status = element("span", "bpi-config-note");
   const resetButton = button("默认", () => {
+    promptArea.value = defaults.prompt;
     timePrompt.value = defaults.time;
     imagePrompt.value = defaults.image;
     status.textContent = "已填入默认文案，记得保存";
-  }, "bpi-mini");
+  });
   const saveButton = button("保存", async () => {
     saveButton.disabled = true;
     try {
       await saveGreetingConfig({
+        prompt: keepDefault(promptArea.value, defaults.prompt),
+        random_rule: {
+          enabled: randomRow.input.checked,
+          chance: Number(randomChance.value) || 10,
+        },
         time_rule: {
           enabled: timeRow.input.checked,
           minutes: Number(timeMinutes.value) || 30,
-          prompt: timePrompt.value.trim(),
+          prompt: keepDefault(timePrompt.value, defaults.time),
         },
         image_rule: {
           enabled: imageRow.input.checked,
           count: Number(imageCount.value) || 10,
-          prompt: imagePrompt.value.trim(),
+          prompt: keepDefault(imagePrompt.value, defaults.image),
         },
       });
       status.textContent = "已保存";
@@ -1391,21 +1417,188 @@ export function createGreetingAutoPanel() {
     }
   }, "bpi-primary");
   actions.append(resetButton, saveButton, status);
-  body.append(timeBlock, imageBlock, note, actions);
+  body.append(promptBlock, timeBlock, imageBlock, note, actions);
   fold.append(element("summary", "", "自动提示"), body);
 
   fetchGreetingConfig()
     .then((config) => {
+      defaults.prompt = config.default_prompt ?? "";
+      defaults.time = config.default_time_prompt ?? "";
+      defaults.image = config.default_image_prompt ?? "";
+      // 没自定义过就把内置规则整段显示出来，别只留一行占位提示
+      promptArea.value = config.prompt || defaults.prompt;
+      randomRow.input.checked = config.random_rule?.enabled === true;
+      randomChance.value = String(config.random_rule?.chance ?? 10);
       const timeRule = config.time_rule ?? {};
       const imageRule = config.image_rule ?? {};
       timeRow.input.checked = timeRule.enabled === true;
       timeMinutes.value = String(timeRule.minutes ?? 30);
-      timePrompt.value = timeRule.prompt ?? "";
+      timePrompt.value = timeRule.prompt || defaults.time;
       imageRow.input.checked = imageRule.enabled === true;
       imageCount.value = String(imageRule.count ?? 10);
-      imagePrompt.value = imageRule.prompt ?? "";
-      defaults.time = config.default_time_prompt ?? "";
-      defaults.image = config.default_image_prompt ?? "";
+      imagePrompt.value = imageRule.prompt || defaults.image;
+    })
+    .catch((failure) => {
+      status.textContent = failure.message;
+    });
+  return fold;
+}
+
+// ── 其他问候规则：进入问候 / 生成失败安慰 / 静默招呼 ─────────────────────
+// 「自动提示」里已经有运行时间和图片生成各自的提示词；这三个场景原先写死在
+// data/greeting_defaults.json，界面上没有入口，只能改文件。这里补上同样的编辑能力。
+const WELCOME_SLOT_ROWS = [
+  ["morning", "早上 5–11 点"],
+  ["noon", "中午 11–14 点"],
+  ["afternoon", "下午 14–18 点"],
+  ["evening", "傍晚 18–23 点"],
+  ["night", "深夜 23–5 点"],
+];
+
+export function createGreetingOtherPanel() {
+  const fold = element("details", "bpi-fold");
+  fold.style.gridColumn = "1 / -1";
+  const body = element("div", "bpi-fold-body");
+
+  const makePrompt = (rows, minHeight = "96px") => {
+    const area = element("textarea", "bpi-greet-prompt");
+    area.rows = rows;
+    area.style.minHeight = minHeight;
+    return area;
+  };
+
+  const status = element("span", "bpi-config-note");
+  // 后端下发的内置文案：点「默认」时填回来，也用来判断这一栏是不是还跟着默认走
+  let defaults = { welcome: "", error: "", idle: "", slots: {} };
+  // 各组的行内提示，点「默认」后就在自己那行的按钮左边说一句
+  const rowNotes = [];
+
+  // 一组 = 说明（12px，和「问候的 AI」里那些字一样大）+ 行内提示 + 右侧「默认」按钮 + 输入区。
+  // 默认按钮放在右边而不是底部一排，是因为它只作用于自己这一组。
+  const makeGroup = (titleText, inputs, restore) => {
+    const block = element("div", "bpi-greet-settings");
+    const head = element("div", "bpi-greet-row-head");
+    const note = element("span", "bpi-greet-row-note");
+    rowNotes.push(note);
+    head.append(
+      element("span", "bpi-switch-text", titleText),
+      note,
+      // 和「自动提示」里的做法保持一致：点了只把默认文案填进输入框，不写配置，
+      // 要再点「保存」才生效 —— 没保存就等于没用默认，反悔直接关面板即可。
+      button("默认", () => {
+        restore();
+        for (const item of rowNotes) item.textContent = "";
+        note.textContent = "已填入默认文案，记得保存";
+        status.textContent = "";
+      }, "bpi-mini"),
+    );
+    block.append(head, ...inputs);
+    return block;
+  };
+
+  const welcomePrompt = makePrompt(4);
+  const welcomeBlock = makeGroup(
+    "进入页面 · AI 规则：AI 可用时按它现写一句问候（第一行当标题，后面最多两行正文）",
+    [welcomePrompt],
+    () => { welcomePrompt.value = defaults.welcome; },
+  );
+
+  // 五个时段的固定文案收在二级折叠里，免得主面板太长
+  const slotsFold = element("details", "bpi-fold");
+  const slotsBody = element("div", "bpi-fold-body");
+  const slotInputs = {};
+  for (const [key, slotLabel] of WELCOME_SLOT_ROWS) {
+    const row = element("div", "bpi-greet-settings");
+    // 复用 .bpi-greet-prompt 的外观，但标题只有一行，把 96px 的下限压回去
+    const titleInput = element("input", "bpi-greet-prompt");
+    titleInput.type = "text";
+    titleInput.placeholder = "标题（不超过 12 字）";
+    titleInput.style.minHeight = "0";
+    titleInput.style.padding = "5px 9px";
+    const bodyInput = makePrompt(2, "56px");
+    slotInputs[key] = { title: titleInput, body: bodyInput };
+    row.append(
+      element("span", "bpi-switch-text", `${slotLabel}　AI 不可用时显示的固定文案`),
+      titleInput,
+      bodyInput,
+    );
+    slotsBody.appendChild(row);
+  }
+  slotsFold.append(element("summary", "", "进入页面 · 内置文案（AI 不可用时用）"), slotsBody);
+
+  const errorPrompt = makePrompt(4);
+  const errorBlock = makeGroup(
+    "生成失败安慰：只告诉 AI「刚才失败了」，不会发送报错内容和堆栈",
+    [errorPrompt],
+    () => { errorPrompt.value = defaults.error; },
+  );
+
+  const idlePrompt = makePrompt(4);
+  const idleBlock = makeGroup(
+    "静下来招呼：键盘鼠标安静一分钟时说一句",
+    [idlePrompt],
+    () => { idlePrompt.value = defaults.idle; },
+  );
+
+  // 文本框平时就显示默认规则。保存时把「和默认一模一样」的值还原成空串，
+  // 这样配置文件里不会固化成一份默认副本，以后内置文案更新还能跟着走。
+  const keepDefault = (value, fallback) => {
+    const text = String(value ?? "").trim();
+    const base = typeof fallback === "string" ? fallback.trim() : "";
+    return text && text !== base ? text : "";
+  };
+
+  const saveButton = button("保存", async () => {
+    saveButton.disabled = true;
+    try {
+      const slots = {};
+      for (const [key] of WELCOME_SLOT_ROWS) {
+        const fallback = defaults.slots?.[key] ?? {};
+        slots[key] = {
+          title: keepDefault(slotInputs[key].title.value, fallback.title),
+          body: keepDefault(slotInputs[key].body.value, fallback.body),
+        };
+      }
+      await saveGreetingConfig({
+        welcome_rule: {
+          prompt: keepDefault(welcomePrompt.value, defaults.welcome),
+          slots,
+        },
+        error_rule: { prompt: keepDefault(errorPrompt.value, defaults.error) },
+        idle_rule: { prompt: keepDefault(idlePrompt.value, defaults.idle) },
+      });
+      for (const item of rowNotes) item.textContent = "";
+      status.textContent = "已保存";
+    } catch (failure) {
+      status.textContent = failure.message;
+    } finally {
+      saveButton.disabled = false;
+    }
+  }, "bpi-primary");
+
+  const actions = element("div", "bpi-modal-actions");
+  actions.append(saveButton, status);
+  body.append(slotsFold, welcomeBlock, errorBlock, idleBlock, actions);
+  fold.append(element("summary", "", "其他问候规则"), body);
+
+  fetchGreetingConfig()
+    .then((config) => {
+      defaults = {
+        welcome: config.default_welcome_prompt ?? "",
+        error: config.default_error_prompt ?? "",
+        idle: config.default_idle_prompt ?? "",
+        slots: config.default_welcome_slots ?? config.welcome ?? {},
+      };
+      // 没自定义过就把内置规则整段显示出来，不让人对着一行占位提示猜
+      welcomePrompt.value = config.welcome_rule?.prompt || defaults.welcome;
+      errorPrompt.value = config.error_rule?.prompt || defaults.error;
+      idlePrompt.value = config.idle_rule?.prompt || defaults.idle;
+      const slots = config.welcome_slots ?? config.welcome ?? {};
+      for (const [key] of WELCOME_SLOT_ROWS) {
+        const fallback = defaults.slots?.[key] ?? {};
+        slotInputs[key].title.value = slots?.[key]?.title ?? fallback.title ?? "";
+        slotInputs[key].body.value = slots?.[key]?.body ?? fallback.body ?? "";
+      }
     })
     .catch((failure) => {
       status.textContent = failure.message;

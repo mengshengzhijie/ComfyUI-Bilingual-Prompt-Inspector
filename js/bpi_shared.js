@@ -1351,7 +1351,7 @@ function injectBpiStyles() {
 .bpi-model-line .bpi-button{flex:none;white-space:nowrap;background-color:var(--bpm-accent);border-color:var(--bpm-accent-border);color:#fff}
 .bpi-model-line .bpi-button:hover{background-color:var(--bpm-accent-hover);border-color:var(--bpm-accent-border);color:#fff}
 .bpi-switch-line{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.bpi-greet-settings{display:flex;flex-direction:column;gap:6px;padding:4px 0 2px}
+.bpi-greet-settings{display:flex;flex-direction:column;gap:6px;padding:4px 0 2px}.bpi-greet-row-head{display:flex;align-items:center;gap:8px;justify-content:space-between}.bpi-switch-row.is-muted{opacity:.45}.bpi-greet-row-head .bpi-switch-text{flex:1 1 auto;min-width:0;line-height:1.5;color:var(--bpi-text);font-weight:600}.bpi-greet-row-head .bpi-mini{flex:none;font-size:13px;line-height:1.5;padding:5px 14px;border-radius:5px}.bpi-modal-actions .bpi-mini{font-size:13px;line-height:1.5;padding:6px 16px;border-radius:5px}.bpi-greet-row-note{flex:none;font-size:11px;line-height:1.5;white-space:nowrap;color:var(--bpi-status-busy)}
 .bpi-greet-settings .bpi-greet-prompt{width:100%;box-sizing:border-box;min-height:96px;padding:7px 9px;border:1px solid var(--bpi-field-border);border-radius:5px;background-color:var(--bpi-field-bg);color:var(--bpi-input-text);font:12px/1.6 Arial,sans-serif;resize:vertical}
 .bpi-greet-settings .bpi-modal-actions{display:flex;align-items:center;gap:8px}
 .bpi-rule-label{position:relative;display:flex;align-self:start;min-width:0;padding-bottom:16px}

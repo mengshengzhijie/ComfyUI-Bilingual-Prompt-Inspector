@@ -57,12 +57,14 @@ import { createLibraryView, openLibraryItemDialog } from "./bpi_library.js";
 import {
   createGreetingAiPanel,
   createGreetingAutoPanel,
-  createGreetingSettingsPanel,
+  createGreetingOtherPanel,
+  createGreetingPersonaPanel,
   generateGreeting,
   greetingEnabled,
   loadGreetingConfig,
   restartGreetingAutoTimer,
   setGreetingRule,
+  setSaveTokens,
   setWelcomeEnabled,
   welcomeEnabled,
   setGreetingEnabled,
@@ -1372,25 +1374,21 @@ async function buildAppearanceForm(host, loading) {
   welcomeToggle.checked = welcomeEnabled();
   const welcomeTrack = element("span", "bpi-switch-track");
   welcomeTrack.appendChild(element("span", "bpi-switch-thumb"));
-  const welcomeHelp = element("span", "bpi-help", "?");
-  welcomeHelp.appendChild(element("span", "bpi-help-pop",
-    "打开页面时请 AI 按当前时间说一句问候（早上/中午/下午/晚上/深夜各不相同）。AI 不可用时退回内置文案；两者的提示词都在 data/greeting_defaults.json，界面上不提供编辑。"));
-  welcomeRow.append(welcomeToggle, welcomeTrack, element("span", "bpi-switch-text", "每次进入时问候"), welcomeHelp);
+  welcomeRow.append(welcomeToggle, welcomeTrack, element("span", "bpi-switch-text", "每次进入时问候"));
   welcomeToggle.addEventListener("change", () => setWelcomeEnabled(welcomeToggle.checked));
 
   // 失败安慰 / 静默招呼：开关一点就存，不用进去点保存
-  const makeSideSwitch = (text, help, rule, extraNodes = []) => {
+  const makeSideSwitch = (text, rule, extraNodes = [], save) => {
     const row = element("label", "bpi-switch-row bpi-switch-accent");
     const toggle = element("input", "bpi-switch");
     toggle.type = "checkbox";
     const track = element("span", "bpi-switch-track");
     track.appendChild(element("span", "bpi-switch-thumb"));
-    const mark = element("span", "bpi-help", "?");
-    mark.appendChild(element("span", "bpi-help-pop", help));
-    row.append(toggle, track, element("span", "bpi-switch-text", text), mark, ...extraNodes);
+    row.append(toggle, track, element("span", "bpi-switch-text", text), ...extraNodes);
     toggle.addEventListener("change", async () => {
       try {
-        await setGreetingRule(rule, toggle.checked);
+        if (save) await save(toggle.checked);
+        else await setGreetingRule(rule, toggle.checked);
         restartGreetingAutoTimer();
       } catch (failure) {
         toggle.checked = !toggle.checked;
@@ -1399,23 +1397,21 @@ async function buildAppearanceForm(host, loading) {
     });
     return { row, toggle };
   };
-  const errorSwitch = makeSideSwitch(
-    "生成失败时安慰一下",
-    "生成失败时有 1/5 的概率让 AI 安慰你一句。只告诉它「刚才失败了」，不会把报错内容和堆栈发过去。提示词文件：data/greeting_defaults.json（error_prompt 段）。",
-    "error_rule",
-  );
-  const idleSwitch = makeSideSwitch(
-    "静下来时招呼一声",
-    "键盘鼠标安静超过 1 分钟，就让 AI 说句话。中间只要敲键盘、点鼠标或滚动滚轮就重新计时。提示词文件：data/greeting_defaults.json（idle_prompt 段）。",
-    "idle_rule",
-  );
+  // 「默认的嘴有点毒」：内置的安慰文案是会吐槽的，先说一声，别指望它一定哄人
+  const errorTone = element("span", "bpi-help", "!");
+  errorTone.appendChild(element("span", "bpi-help-pop", "默认的嘴有点毒"));
+  const errorSwitch = makeSideSwitch("生成失败时安慰一下", "error_rule", [errorTone]);
+  const idleSwitch = makeSideSwitch("静下来时招呼一声", "idle_rule");
+  // 省 AI Token：改用紧凑版文案，和统一人格底色互斥
+  const saveTokensHelp = element("span", "bpi-help", "?");
+  saveTokensHelp.appendChild(element("span", "bpi-help-pop",
+    "开启后改用精简版问候提示词（data/greeting_compact.json），每次请求更省 token。\n"
+    + "为保证省 token 的效果，会同时关闭统一人格底色；反过来打开人格底色也会把它关掉。\n"
+    + "代价：语气更朴素，界面上改过的文案在这个模式下不生效。"));
+  const saveTokensSwitch = makeSideSwitch("省 AI Token", "save_tokens", [saveTokensHelp], setSaveTokens);
+  // 统一人格底色：开关只管开合，具体内容在「问候的 AI」下面那块折叠里
+  const personaSwitch = makeSideSwitch("统一人格底色", "persona");
 
-  const greetPanel = createGreetingSettingsPanel();
-  const greetSettings = button("设置", () => {
-    greetPanel.hidden = !greetPanel.hidden;
-    // 展开时按钮变蓝，提示「再点一下收起」
-    greetSettings.classList.toggle("bpi-toggle-on", !greetPanel.hidden);
-  }, "bpi-mini");
   // 请求：按「设置」里写的要求现问一次 AI，结果直接弹成右上角那张卡
   const greetRequest = button("请求", async () => {
     const card = startGreeting({ title: "正在生成" });
@@ -1429,19 +1425,59 @@ async function buildAppearanceForm(host, loading) {
       notify(failure.message || "请求失败", "error");
     }
   }, "bpi-mini");
-  greetLine.append(greetRow, greetSettings, greetRequest);
+  greetLine.append(greetRow, greetRequest);
   // 包成折叠块：以后生成张数、运行时长、日志这些都往这里塞
   const greetFold = element("details", "bpi-fold");
   greetFold.style.gridColumn = "1 / -1";
   const greetFoldBody = element("div", "bpi-fold-body");
+  const greetPersonaPanel = createGreetingPersonaPanel();
+  greetPersonaPanel.hidden = true;
   const greetAiPanel = createGreetingAiPanel();
   const greetAutoPanel = createGreetingAutoPanel();
+  const greetOtherPanel = createGreetingOtherPanel();
+  // 省 token 开着时人格底色只是「暂时让位」：变淡 + 提示，但仍然可以点 ——
+  // 点一下就会把省 AI Token 关掉、切回人格底色。锁死（disabled）不是这里的语义。
+  const setPersonaDimmed = (dimmed) => {
+    personaSwitch.row.classList.toggle("is-muted", dimmed);
+    personaSwitch.row.title = dimmed ? "点一下会关掉省 AI Token，切到统一人格底色" : "";
+  };
+  const syncPersonaBlock = () => {
+    const dimmed = saveTokensSwitch.toggle.checked;
+    setPersonaDimmed(dimmed);
+    greetPersonaPanel.hidden = dimmed || !personaSwitch.toggle.checked;
+  };
+  saveTokensSwitch.toggle.addEventListener("change", () => {
+    if (saveTokensSwitch.toggle.checked) personaSwitch.toggle.checked = false;
+    syncPersonaBlock();
+  });
+  personaSwitch.toggle.addEventListener("change", () => {
+    if (personaSwitch.toggle.checked && saveTokensSwitch.toggle.checked) {
+      // 程序赋值 checked 不会触发 change，所以这里手动把它落库并取消勾选
+      saveTokensSwitch.toggle.checked = false;
+      setSaveTokens(false).catch(() => {});
+    }
+    syncPersonaBlock();
+  });
   // 编辑区紧跟开关行：展开「问候的 AI」「自动提示」也不会把输入框挤到看不见
-  greetFoldBody.append(greetLine, welcomeRow, errorSwitch.row, idleSwitch.row, greetPanel, greetAiPanel, greetAutoPanel);
+  greetFoldBody.append(
+    greetLine,
+    saveTokensSwitch.row,
+    personaSwitch.row,
+    welcomeRow,
+    errorSwitch.row,
+    idleSwitch.row,
+    greetAiPanel,
+    greetPersonaPanel,
+    greetAutoPanel,
+    greetOtherPanel,
+  );
   loadGreetingConfig()
     .then((config) => {
       errorSwitch.toggle.checked = config.error_rule?.enabled === true;
       idleSwitch.toggle.checked = config.idle_rule?.enabled === true;
+      saveTokensSwitch.toggle.checked = config.save_tokens === true;
+      personaSwitch.toggle.checked = config.persona?.enabled === true;
+      syncPersonaBlock();
     })
     .catch(() => {});
   greetFold.append(element("summary", "", "问候与提醒"), greetFoldBody);
