@@ -7,6 +7,9 @@ const PILL_HEIGHT = 26;
 const REFRESH_DELAY = 250;
 // 半透明橙：叠在画布上，亮色深色主题都能用，也不用去猜当前主题
 const AMBER_TINT = "rgba(214,158,46,0.14)";
+// 控件底色再浓一档：它是不透明的深灰 / 浅灰底，14% 的橙压上去基本看不出来，
+// 要重一点才能跟染过色的节点背景接上，不然就是黄底里嵌一条冷灰。
+const AMBER_WIDGET_TINT = "rgba(214,158,46,0.22)";
 
 function injectStyles() {
   if (document.getElementById(STYLE_ID)) return;
@@ -130,6 +133,33 @@ function setPill(node, text, tone, terms = []) {
     : "";
 }
 
+// 节点染黄的时候，把「只保留第一个」那条控件也染上同一支橙，否则黄底里
+// 嵌着一条不透明的冷灰，格外跳。两套渲染都得管：
+// - canvas 模式：控件底色来自 BaseWidget 上的 background_color getter（读全局主题
+//   常量，没有按控件覆盖的入口），只能在实例上重定义；取消时删掉定义，让原型
+//   getter 继续读主题常量，运行时切主题也不会卡在旧颜色上。
+// - Nodes 2.0：把控件渲染成 DOM，那张 getter 根本不跑，底色是 bg-input 这个 class，
+//   得直接给控件行写 inline background-color。
+function setWidgetTint(node, state, warm) {
+  const widget = state.keepFirst;
+  if (widget && state.warm !== warm) {
+    state.warm = warm;
+    if (warm) {
+      Object.defineProperty(widget, "background_color", {
+        configurable: true,
+        get: () => AMBER_WIDGET_TINT,
+      });
+    } else {
+      delete widget.background_color;
+    }
+  }
+  // DOM 每次都要同步：首次调用时控件可能还没挂到页面上，节点也可能被 Vue 重建过
+  const field = document.querySelector(
+    `[data-testid="node-widget"][data-widget-name="keep_first"] [data-part="widget-field"][node-id="${String(node.id)}"]`,
+  );
+  if (field) field.style.backgroundColor = warm ? AMBER_WIDGET_TINT : "";
+}
+
 function applyResult(node, count, terms = []) {
   const state = node._duplicateCheck;
   if (!state) return;
@@ -146,7 +176,10 @@ function applyResult(node, count, terms = []) {
   } else {
     setPill(node, t("No duplicates"), "idle");
   }
-  node.bgcolor = state.connected && count > 0 ? AMBER_TINT : undefined;
+  // 节点背景和「只保留第一个」那条控件一起变色，缺一个都显得突兀
+  const warm = state.connected && count > 0;
+  setWidgetTint(node, state, warm);
+  node.bgcolor = warm ? AMBER_TINT : undefined;
   node.setDirtyCanvas?.(true, true);
 }
 
@@ -229,8 +262,8 @@ app.registerExtension({
         if (!arrow.hidden) toggleList(nodeRef);
       });
       this._duplicateCheck = {
-        pill, dot, textNode, toggle: arrow, list,
-        count: 0, connected: false, expanded: false, terms: [], baseHeight: 0,
+        pill, dot, textNode, toggle: arrow, list, keepFirst: toggle,
+        count: 0, connected: false, expanded: false, warm: false, terms: [], baseHeight: 0,
       };
       try {
         const holdHeight = () => PILL_HEIGHT
